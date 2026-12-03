@@ -76,9 +76,9 @@
 <body>
 <header>
   <h1>広報活動記録</h1>
-  <p>訪問先・名刺・先方の感触を残すための記録です（開いた全員で共有）</p>
+  <p>訪問先・名刺・感触のメモ（みんなで共有）</p>
 </header>
-<div class="notice">このページはリンクを知っている人がログインなしで使えます。名刺などの個人情報の取り扱いに注意してください。</div>
+<div class="notice">リンクを知っている人は、ログインなしでそのまま使えます。名刺など個人情報が入っているので、扱いには気をつけて。</div>
 <main id="app"></main>
 <button class="fab hidden" id="fabAdd">＋ 訪問先を追加</button>
 <input type="file" id="importFile" accept="application/json" class="hidden">
@@ -715,10 +715,10 @@ function renderHomeRecCard() {
     html += '<div class="row"><span class="rec-live grow" id="home_rec_status">録音中 0:00</span>'
       + '<button type="button" id="home_rec_stop" style="border-color:var(--danger); color:var(--danger); font-weight:700;">■ 停止</button></div>'
       + '<div id="home_rec_live" class="transcript hidden"></div>'
-      + '<div class="muted" style="margin-top:6px;">録音音声はこの端末に保存されます。停止したあと、付ける訪問記録を選べます。</div>';
+      + '<div class="muted" style="margin-top:6px;">音声はこの端末に残ります。止めたら、付ける訪問記録を選べます。</div>';
   } else if (homeRec.pending) {
     var pa = homeRec.pending;
-    html += '<div class="small"><strong>録音が終わりました</strong>（' + fmtDur(pa.duration) + '）　付ける訪問記録を選んでください</div>'
+    html += '<div class="small"><strong>録音できました</strong>（' + fmtDur(pa.duration) + '）　付ける訪問記録を選んで</div>'
       + '<audio controls src="' + pa.url + '"></audio>'
       + (pa.transcript ? '<div class="transcript">' + esc(pa.transcript) + "</div>" : "");
     var allVisits = [];
@@ -739,15 +739,15 @@ function renderHomeRecCard() {
         + state.destinations.map(function (p) {
           return '<option value="' + p.id + '">' + esc(p.name) + "</option>";
         }).join("") + "</select>"
-        + '<div class="row" style="margin-top:8px;"><button type="button" class="grow" id="home_new_btn">訪問先を選んで記録を作成</button></div>';
+        + '<div class="row" style="margin-top:8px;"><button type="button" class="grow" id="home_new_btn">訪問先を選んで記録を作る</button></div>';
     }
     if (!allVisits.length && !state.destinations.length) {
-      html += '<div class="muted" style="margin-top:8px;">付ける先がありません。先に訪問先を追加してください。</div>';
+      html += '<div class="muted" style="margin-top:8px;">付ける先がありません。先に訪問先の登録を。</div>';
     }
     html += '<div class="row" style="margin-top:10px;"><button type="button" class="ghost" id="home_rec_discard" style="color:var(--danger);">この録音を破棄</button></div>';
   } else {
     html += '<button type="button" class="rec-btn" id="home_rec_start">● 録音する</button>'
-      + '<div class="muted" style="margin-top:6px;">面談をその場で録音できます。停止したあと、付ける訪問記録を選べます（音声はこの端末に保存されます）。</div>';
+      + '<div class="muted" style="margin-top:6px;">面談をその場で録音。止めたあと、付ける訪問記録を選べます。音声はこの端末に保存。</div>';
   }
   html += "</div>";
   return html;
@@ -774,7 +774,7 @@ function attachHomeRecHandlers() {
       else { alert("録音を付けました。"); render(); }
     }).catch(function () {
       attachBtn.disabled = false;
-      alert("録音の保存に失敗しました。");
+      alert("録音を保存できませんでした。");
     });
   });
   var newBtn = document.getElementById("home_new_btn");
@@ -811,8 +811,8 @@ function startHomeRecording() {
       }
     },
     onError: function (kind) {
-      if (kind === "unsupported") alert("このブラウザは録音に対応していません。Chrome / Edge などでお試しください。");
-      else if (kind === "permission") alert("マイクの許可が得られませんでした。ブラウザの設定でマイクを許可してください。");
+      if (kind === "unsupported") alert("このブラウザでは録音できません。ChromeやEdgeで開いてみて。");
+      else if (kind === "permission") alert("マイクが使えませんでした。ブラウザの設定でマイクの許可を確認して。");
     },
     onStop: function (result) {
       if (homeRec.session === session) homeRec.session = null;
@@ -853,7 +853,7 @@ function renderHome() {
   });
 
   if (!list.length) {
-    html += '<div class="card empty">まだ訪問先がありません。<br>右下の「＋ 訪問先を追加」から登録してください。</div>';
+    html += '<div class="card empty">まだ訪問先がありません。<br>まずは右下の「＋ 訪問先を追加」から。</div>';
   }
   list.forEach(function (p) {
     var vs = visitsOf(state, p.id);
@@ -912,7 +912,7 @@ function renderPlaceForm(id) {
     + '<div class="row" style="margin-top:16px;"><button class="primary grow" id="save">保存する</button>'
     + '<button id="cancel">戻る</button></div>'
     + (p ? '<div style="margin-top:18px;"><button class="danger" id="del">この訪問先を完全に削除</button>'
-      + '<div class="muted" style="margin-top:4px;">名刺・訪問記録もすべて消え、復元できません。</div></div>' : "")
+      + '<div class="muted" style="margin-top:4px;">名刺も訪問記録も全部消えます。元には戻せません。</div></div>' : "")
     + "</div>";
   app.innerHTML = html;
   document.getElementById("cancel").addEventListener("click", function () {
@@ -925,7 +925,7 @@ function renderPlaceForm(id) {
       phone: document.getElementById("f_phone").value,
       note: document.getElementById("f_note").value
     };
-    if (!data.name.trim()) { alert("機関・施設名を入れてください。"); return; }
+    if (!data.name.trim()) { alert("機関・施設名が入っていません。"); return; }
     var btn = document.getElementById("save");
     btn.disabled = true;
     var job = p ? updateDestination(p.id, data).then(function () { return p.id; }) : createDestination(data);
@@ -934,8 +934,8 @@ function renderPlaceForm(id) {
   });
   if (p) {
     document.getElementById("del").addEventListener("click", function () {
-      if (!confirm("「" + p.name + "」を削除しますか？\n名刺・訪問記録もすべて消え、共有先の全員から消えます。復元できません。")) return;
-      if (!confirm("本当に削除します。よろしいですか？")) return;
+      if (!confirm("「" + p.name + "」を消しますか？\n名刺も訪問記録も全部消えて、みんなから見えなくなります。元には戻せません。")) return;
+      if (!confirm("本当に消しますか？")) return;
       deleteDestinationCascade(p.id).then(function () { go("home"); })
         .catch(function (e) { alert("削除できませんでした：" + (e && e.message ? e.message : e)); });
     });
@@ -957,7 +957,7 @@ function renderPlace(id) {
     + "</div>";
 
   html += '<div class="section-title">名刺（担当者）</div>';
-  if (!contacts.length) html += '<div class="card empty">名刺はまだ登録されていません。</div>';
+  if (!contacts.length) html += '<div class="card empty">名刺はまだありません。</div>';
   contacts.forEach(function (c) {
     html += '<div class="card"><div class="row"><strong class="grow">' + esc(c.name)
       + (c.title ? ' <span class="muted">' + esc(c.title) + "</span>" : "") + "</strong>"
@@ -973,7 +973,7 @@ function renderPlace(id) {
 
   html += '<div class="section-title">訪問履歴</div>';
   html += '<button class="primary" id="addVisit" style="width:100%;">＋ 訪問を記録する</button>';
-  html += '<div class="warn" style="margin-top:10px;">録音音声はこの端末に保存されます。文字起こしは共有されます。</div>';
+  html += '<div class="warn" style="margin-top:10px;">録音した音声はこの端末だけに残ります。文字起こしはみんなに共有されます。</div>';
   if (!visits.length) {
     html += '<div class="card empty" style="margin-top:12px;">訪問記録はまだありません。</div>';
   } else {
@@ -1017,7 +1017,7 @@ function renderPlace(id) {
   });
   app.querySelectorAll("[data-del-visit]").forEach(function (b) {
     b.addEventListener("click", function () {
-      if (!confirm("この訪問記録を削除しますか？\n共有先の全員から消えます。この端末の録音も一緒に消えます。")) return;
+      if (!confirm("この訪問記録を消しますか？\nみんなから見えなくなります。この端末の録音も一緒に消えます。")) return;
       deleteVisitRemote(b.getAttribute("data-del-visit"))
         .catch(function (e) { alert("削除できませんでした：" + (e && e.message ? e.message : e)); });
     });
@@ -1055,7 +1055,7 @@ function renderCardForm(placeId, cardId) {
     + '<label>メール</label><input id="c_email" value="' + esc(c ? c.email : "") + '" inputmode="email">'
     + '<label>メモ</label><textarea id="c_note">' + esc(c ? c.note : "") + "</textarea>"
     + '<label>名刺の写真</label>'
-    + '<div class="warn">写真は長辺1280pxに縮小して、記録と一緒にクラウドへ保存され、このページを開いた全員に共有されます。写真を選ぶと、写っている文字を自動で読み取り、氏名・電話などを候補として入力します（読み取りは端末内で行い、あとから手で直せます）。</div>'
+    + '<div class="warn">写真は長辺1280pxに縮小して記録と一緒に保存され、開いた人みんなに共有されます。写真を選ぶと文字を読み取り、氏名・電話などを自動で入力します（読み取りはこの端末の中だけ。あとから手で直せます）。</div>'
     + '<input id="c_photo" type="file" accept="image/*">'
     + '<img id="c_photo_prev" class="thumb' + (c && c.photo ? "" : " hidden") + '" alt="名刺の写真"' + (c && c.photo ? ' src="' + c.photo + '"' : "") + '>'
     + '<button type="button" class="ghost' + (c && c.photo ? "" : " hidden") + '" id="c_photo_remove" style="color:var(--danger);">写真を削除する</button>'
@@ -1083,7 +1083,7 @@ function renderCardForm(placeId, cardId) {
       ocrBtn.classList.remove("hidden");
       runCardOcr();
     }).catch(function () {
-      alert("写真を読み込めませんでした。別の写真でお試しください。");
+      alert("写真を読み込めませんでした。別の写真に変えてみて。");
     });
   });
   photoRemoveBtn.addEventListener("click", function () {
@@ -1112,7 +1112,7 @@ function renderCardForm(placeId, cardId) {
     if (!photoState.dataUrl) return;
     var myRun = ++ocrRunId;
     ocrBtn.disabled = true;
-    setOcrStatus("写真から文字を読み取っています…（初回は少し時間がかかります）");
+    setOcrStatus("文字を読み取り中…（初回は少し時間がかかります）");
     ocrBarWrap.classList.remove("hidden");
     ocrBar.style.width = "0%";
     recognizeCardText(photoState.dataUrl, function (p) {
@@ -1122,14 +1122,14 @@ function renderCardForm(placeId, cardId) {
       ocrBarWrap.classList.add("hidden");
       var filled = applyOcrToCardForm(parseBusinessCard(text || ""));
       if (filled.length) {
-        setOcrStatus("読み取り結果を入力しました：" + filled.join("・") + "\n内容を確認し、違っていたら直してください（黄色い欄が自動で入力した欄です）。");
+        setOcrStatus("読み取った内容を入れました：" + filled.join("・") + "\n合っているか確認を。黄色い欄が自動で入れた欄です。");
       } else {
-        setOcrStatus("読み取れませんでした。手入力してください。");
+        setOcrStatus("うまく読み取れませんでした。手で入力を。");
       }
     }).catch(function () {
       if (myRun !== ocrRunId) return;
       ocrBarWrap.classList.add("hidden");
-      setOcrStatus("読み取れませんでした。手入力してください。");
+      setOcrStatus("うまく読み取れませんでした。手で入力を。");
     }).then(function () {
       if (myRun === ocrRunId) ocrBtn.disabled = false;
     });
@@ -1152,7 +1152,7 @@ function renderCardForm(placeId, cardId) {
       note: document.getElementById("c_note").value,
       photo: photoState.dataUrl
     };
-    if (!data.name.trim()) { alert("氏名を入れてください。"); return; }
+    if (!data.name.trim()) { alert("氏名が入っていません。"); return; }
     var btn = document.getElementById("save");
     btn.disabled = true;
     var job = c ? updateCard(c.id, data) : createCard(placeId, data);
@@ -1161,7 +1161,7 @@ function renderCardForm(placeId, cardId) {
   });
   if (c) {
     document.getElementById("del").addEventListener("click", function () {
-      if (!confirm("この名刺を削除しますか？\n共有先の全員から消えます。")) return;
+      if (!confirm("この名刺を消しますか？\nみんなから見えなくなります。")) return;
       deleteCard(c.id).then(function () { go("place", placeId); })
         .catch(function (e) { alert("削除できませんでした：" + (e && e.message ? e.message : e)); });
     });
@@ -1373,9 +1373,9 @@ function renderVisitForm(placeId, visitId) {
     }).join("") + "</div>"
     + '<label>次回予定日</label><input id="v_nextdate" type="date" value="' + esc(v ? v.nextDate : "") + '">' 
     + '<div class="section-title">面談の録音</div>'
-    + '<div class="warn">録音音声はこの端末に保存されます。文字起こしは共有されます。<br>'
-    + '録音にはマイクの許可が必要です。Chrome / Edge など対応ブラウザでお使いください。'
-    + '対応ブラウザでは録音と同時に文字起こしもできますが、これはブラウザの音声認識機能で、AIによる要約ではありません。</div>'
+    + '<div class="warn">音声はこの端末に保存、文字起こしはみんなに共有されます。<br>'
+    + '録音にはマイクの許可が要ります。ChromeやEdgeで開いてください。'
+    + '文字起こしはブラウザの音声認識を使ったもので、AIの要約ではありません。</div>'
     + (v ? '<div id="rec_saved"></div>' : "")
     + '<div class="rec-box">'
     + '<div class="row"><button type="button" id="rec_start">● 録音開始</button>'
@@ -1435,15 +1435,15 @@ function renderVisitForm(placeId, visitId) {
     if (!text) return;
     var ta = document.getElementById("v_points");
     ta.value = (ta.value ? ta.value.replace(/\s+$/, "") + "\n" : "") + text;
-    alert("文字起こしを「会話の要点」に反映しました。");
+    alert("文字起こしを「会話の要点」に入れました。");
   }
   function renderPendingAudios() {
     recPendingEl.innerHTML = pendingAudios.map(function (pa, i) {
-      return '<div style="margin-top:10px;"><div class="small"><strong>録音（未保存）</strong>（' + fmtDur(pa.duration) + '）'
-        + '　このまま「保存する」を押すと、この端末に保存されます</div>'
+      return '<div style="margin-top:10px;"><div class="small"><strong>録音（まだ保存していません）</strong>（' + fmtDur(pa.duration) + '）'
+        + '　このまま「保存する」を押すと、この端末に残ります</div>'
         + '<audio controls src="' + pa.url + '"></audio>'
         + (pa.transcript ? '<div class="transcript">' + esc(pa.transcript) + "</div>"
-          + '<button type="button" class="ghost" data-pending-points="' + i + '">この文字起こしを「会話の要点」に反映</button>' : "")
+          + '<button type="button" class="ghost" data-pending-points="' + i + '">この文字起こしを要点に入れる</button>' : "")
         + '<button type="button" class="ghost" data-pending-del="' + i + '" style="color:var(--danger);">この録音を破棄</button></div>';
     }).join("");
     recPendingEl.querySelectorAll("[data-pending-del]").forEach(function (b) {
@@ -1471,7 +1471,7 @@ function renderVisitForm(placeId, visitId) {
         return '<div class="rec-box"><div class="small"><strong>録音（この端末）</strong> ' + esc(fmtDateTime(r.createdAt)) + '（' + fmtDur(r.duration) + '）</div>'
           + '<audio controls src="' + url + '"></audio>'
           + (r.transcript ? '<div class="transcript">' + esc(r.transcript) + "</div>"
-            + '<button type="button" class="ghost" data-saved-points="' + r.id + '">この文字起こしを「会話の要点」に反映</button>' : "")
+            + '<button type="button" class="ghost" data-saved-points="' + r.id + '">この文字起こしを要点に入れる</button>' : "")
           + '<button type="button" class="ghost" data-saved-del="' + r.id + '" style="color:var(--danger);">この録音を削除</button></div>';
       }).join("");
       recSavedEl.querySelectorAll("[data-saved-del]").forEach(function (b) {
@@ -1504,8 +1504,8 @@ function renderVisitForm(placeId, visitId) {
         recLiveEl.textContent = session.collector.text();
       },
       onError: function (kind) {
-        if (kind === "unsupported") alert("このブラウザは録音に対応していません。Chrome / Edge などでお試しください。");
-        else if (kind === "permission") alert("マイクの許可が得られませんでした。ブラウザの設定でマイクを許可してください。");
+        if (kind === "unsupported") alert("このブラウザでは録音できません。ChromeやEdgeで開いてみて。");
+        else if (kind === "permission") alert("マイクが使えませんでした。ブラウザの設定でマイクの許可を確認して。");
       },
       onStop: function (result) {
         if (currentSession === session) currentSession = null;
@@ -1547,8 +1547,8 @@ function renderVisitForm(placeId, visitId) {
       points: document.getElementById("v_points").value,
       nextDate: document.getElementById("v_nextdate").value
     };
-    if (!data.date) { alert("訪問日を入れてください。"); return; }
-    if (currentSession) { alert("録音中です。先に「停止」を押してください。"); return; }
+    if (!data.date) { alert("訪問日が入っていません。"); return; }
+    if (currentSession) { alert("録音中です。先に「停止」を押して。"); return; }
     var btn = document.getElementById("save");
     btn.disabled = true;
     var job = v ? updateVisit(v.id, data).then(function () { return v.id; }) : createVisit(placeId, data);
@@ -1557,7 +1557,7 @@ function renderVisitForm(placeId, visitId) {
         return Promise.all(pendingAudios.map(function (pa) {
           return saveAudioRecord(vid, pa.blob, pa.duration, pa.transcript);
         })).then(function () { go("place", placeId); }, function () {
-          alert("録音の保存に失敗しました。訪問記録自体は保存されています。");
+          alert("録音は保存できませんでした。訪問記録のほうは保存されています。");
           go("place", placeId);
         });
       }
@@ -1572,12 +1572,12 @@ function renderVisitForm(placeId, visitId) {
 function renderData() {
   var html = '<button class="ghost" id="back">← 一覧へ戻る</button>'
     + '<div class="card"><h3 style="margin-top:0;">データ管理</h3>'
-    + '<div class="warn">記録はクラウド（Firebase）に保存され、このページを開いた全員で共有されます。'
-    + '録音音声だけは各端末の中に保存されるため、JSONバックアップには含まれません。'
-    + '名刺写真は記録に含まれ、JSONにも含まれます。JSONの読み込みで置き換えると、現在の共有データはすべて入れ替わります（この端末の録音も消えます）。</div>'
+    + '<div class="warn">記録はクラウド（Firebase）に置いてあって、開いた人みんなで共有しています。'
+    + '録音音声だけは各端末の中に残るので、JSONのバックアップには入りません。'
+    + '名刺写真は記録にもJSONにも入ります。JSONを読み込んで置き換えると、今の共有データは全部入れ替わります（この端末の録音も消えます）。</div>'
     + '<div class="row"><button class="primary grow" id="exp">JSONを書き出す（バックアップ）</button></div>'
     + '<div class="row" style="margin-top:10px;"><button class="grow" id="expCsv">スプレッドシート用に書き出す（CSV）</button></div>'
-    + '<p class="muted">CSVは訪問記録を1行ずつの表にしたもので、ExcelやGoogleスプレッドシートで開けます（読み込みには使えません）。</p>'
+    + '<p class="muted">CSVは訪問記録を1行ずつ並べた表です。ExcelやGoogleスプレッドシートで開けます（このアプリへの読み込みには使えません）。</p>'
     + '<div class="row" style="margin-top:10px;"><button class="grow" id="imp">JSONを読み込む（復元）</button></div>'
     + '<div class="row" style="margin-top:10px;"><button class="danger grow" id="wipe">すべてのデータを消す</button></div>'
     + '<p class="muted">登録件数：訪問先 ' + state.destinations.length + "件 ／ 名刺 " + state.cards.length + "件 ／ 訪問記録 " + state.visits.length + "件</p>"
@@ -1611,7 +1611,7 @@ function renderData() {
         var data = JSON.parse(reader.result);
         var normalized = normalizeImport(data);
         if (!normalized) throw new Error("bad");
-        if (!confirm("現在の共有データを、読み込んだ内容で置き換えます。全員に反映されます。よろしいですか？")) { fileInput.value = ""; return; }
+        if (!confirm("今の共有データを、読み込んだ内容で置き換えます。みんなに反映されます。本当にいいですか？")) { fileInput.value = ""; return; }
         replaceAllData(normalized).then(function () {
           return clearAllAudio();
         }).then(function () {
@@ -1620,13 +1620,13 @@ function renderData() {
         }).catch(function (e) {
           alert("読み込みに失敗しました：" + (e && e.message ? e.message : e));
         });
-      } catch (e) { alert("読み込めませんでした。ファイルを確認してください。"); }
+      } catch (e) { alert("読み込めませんでした。ファイルの中身を確認して。"); }
       fileInput.value = "";
     };
     reader.readAsText(f);
   };
   document.getElementById("wipe").addEventListener("click", function () {
-    if (!confirm("すべてのデータを消します。共有先の全員から消え、復元できません。よろしいですか？")) return;
+    if (!confirm("全部のデータを消します。みんなから見えなくなり、元には戻せません。本当にいいですか？")) return;
     if (!confirm("本当に消しますか？")) return;
     deleteAllDocs().then(function () { return clearAllAudio(); })
       .then(function () { go("home"); })
