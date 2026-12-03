@@ -17,8 +17,7 @@
   header{background:var(--accent); color:#fff; padding:14px 16px; position:sticky; top:0; z-index:10;}
   header h1{margin:0; font-size:19px; font-weight:700;}
   header p{margin:2px 0 0; font-size:12px; opacity:.85;}
-  header .authrow{display:flex; gap:8px; align-items:center; margin-top:8px; font-size:13px;}
-  header .authrow button{background:transparent; color:#fff; border:1px solid rgba(255,255,255,.6); padding:5px 12px; font-size:13px;}
+  .notice{background:#fdf3e7; color:#7a4a12; border-bottom:1px solid #ecd9bd; padding:9px 16px; font-size:13px; font-weight:700;}
   main{max-width:760px; margin:0 auto; padding:14px 12px 90px;}
   .card{background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px; margin-bottom:12px;}
   .row{display:flex; gap:8px; align-items:center; flex-wrap:wrap;}
@@ -69,27 +68,21 @@
   .ocr-bar{height:8px; background:var(--chip); border-radius:99px; overflow:hidden; margin-top:6px;}
   .ocr-bar > div{height:100%; background:var(--accent); width:0%; transition:width .2s;}
   .empty{color:var(--sub); text-align:center; padding:26px 10px; font-size:14px;}
-  .login-wrap{max-width:420px; margin:40px auto 0; text-align:center;}
   a{color:var(--accent);}
 </style>
 </head>
 <body>
 <header>
   <h1>広報活動記録</h1>
-  <p>訪問先・名刺・先方の感触を残すための記録です（ログインした全員で共有）</p>
-  <div class="authrow hidden" id="authBar">
-    <span class="grow" id="authUser"></span>
-    <button id="logoutBtn" type="button">ログアウト</button>
-  </div>
+  <p>訪問先・名刺・先方の感触を残すための記録です（開いた全員で共有）</p>
 </header>
+<div class="notice">このページはリンクを知っている人がログインなしで使えます。名刺などの個人情報の取り扱いに注意してください。</div>
 <main id="app"></main>
 <button class="fab hidden" id="fabAdd">＋ 訪問先を追加</button>
 <input type="file" id="importFile" accept="application/json" class="hidden">
 
 <script type="module">
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
-import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged }
-  from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
 import { getFirestore, collection, doc, addDoc, setDoc, updateDoc, deleteDoc,
   onSnapshot, writeBatch, query, orderBy }
   from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
@@ -327,11 +320,9 @@ function deleteAudio(id) { return idbDelete("audio", id); }
 function deleteAudioForVisit(visitId) { return idbDeleteByIndex("audio", "visitId", visitId); }
 function clearAllAudio() { return idbClear("audio"); }
 
-/* ============ Firebase データ層（認証＋Firestore共有） ============ */
+/* ============ Firebase データ層（ログインなし・Firestore共有） ============ */
 var fbApp = initializeApp(firebaseConfig);
-var auth = getAuth(fbApp);
 var fs = getFirestore(fbApp);
-var currentUser = null;
 var state = { destinations: [], cards: [], visits: [] };
 var unsubscribers = [];
 
@@ -466,12 +457,10 @@ function exportData() {
 
 
 /* ============ 画面層 ============ */
-var view = { name: "login", placeId: null, cardId: null, visitId: null };
+var view = { name: "home", placeId: null, cardId: null, visitId: null };
 var homeFilter = { cat: "すべて", q: "" };
 var app = document.getElementById("app");
 var fab = document.getElementById("fabAdd");
-var authBar = document.getElementById("authBar");
-var authUser = document.getElementById("authUser");
 var mediaUrls = [];
 var activeRecAbort = null;
 function releaseMediaUrls() {
@@ -501,40 +490,19 @@ function go(name, placeId) {
 }
 /* Firestoreの更新通知：フォーム編集中は入力を壊さないよう再描画しない */
 function onStateChanged() {
-  if (!currentUser) return;
   if (view.name === "home" || view.name === "place" || view.name === "data") render();
 }
 
 function render() {
   if (typeof activeRecAbort === "function") { activeRecAbort(); }
   releaseMediaUrls();
-  var signedIn = !!currentUser;
-  authBar.classList.toggle("hidden", !signedIn);
-  if (signedIn) authUser.textContent = (currentUser.email || "") + " でログイン中";
-  fab.classList.toggle("hidden", !(signedIn && view.name === "home"));
-  if (!signedIn) { renderLogin(); return; }
-  if (view.name === "home" || view.name === "login") renderHome();
+  fab.classList.toggle("hidden", view.name !== "home");
+  if (view.name === "home") renderHome();
   else if (view.name === "placeForm") renderPlaceForm(view.placeId);
   else if (view.name === "place") renderPlace(view.placeId);
   else if (view.name === "cardForm") renderCardForm(view.placeId, view.cardId);
   else if (view.name === "visitForm") renderVisitForm(view.placeId, view.visitId);
   else if (view.name === "data") renderData();
-}
-
-function renderLogin() {
-  app.innerHTML = '<div class="login-wrap"><div class="card">'
-    + '<h3 style="margin-top:0;">ログインが必要です</h3>'
-    + '<p class="small">このアプリの記録は、Googleアカウントでログインした全員で共有されます。'
-    + 'ログインするまで記録は表示されません。</p>'
-    + '<button class="primary" id="loginBtn" style="width:100%;">Googleでログイン</button>'
-    + '<p class="muted" style="margin-top:12px;">録音音声はこの端末に保存されます。文字起こしは共有されます。</p>'
-    + "</div></div>";
-  document.getElementById("loginBtn").addEventListener("click", function () {
-    var provider = new GoogleAuthProvider();
-    signInWithPopup(auth, provider).catch(function (err) {
-      alert("ログインできませんでした：" + (err && err.message ? err.message : err));
-    });
-  });
 }
 
 function renderHome() {
@@ -761,7 +729,7 @@ function renderCardForm(placeId, cardId) {
     + '<label>メール</label><input id="c_email" value="' + esc(c ? c.email : "") + '" inputmode="email">'
     + '<label>メモ</label><textarea id="c_note">' + esc(c ? c.note : "") + "</textarea>"
     + '<label>名刺の写真</label>'
-    + '<div class="warn">写真は長辺1280pxに縮小して、記録と一緒にクラウドへ保存され、ログインした全員に共有されます。写真を選ぶと、写っている文字を自動で読み取り、氏名・電話などを候補として入力します（読み取りは端末内で行い、あとから手で直せます）。</div>'
+    + '<div class="warn">写真は長辺1280pxに縮小して、記録と一緒にクラウドへ保存され、このページを開いた全員に共有されます。写真を選ぶと、写っている文字を自動で読み取り、氏名・電話などを候補として入力します（読み取りは端末内で行い、あとから手で直せます）。</div>'
     + '<input id="c_photo" type="file" accept="image/*">'
     + '<img id="c_photo_prev" class="thumb' + (c && c.photo ? "" : " hidden") + '" alt="名刺の写真"' + (c && c.photo ? ' src="' + c.photo + '"' : "") + '>'
     + '<button type="button" class="ghost' + (c && c.photo ? "" : " hidden") + '" id="c_photo_remove" style="color:var(--danger);">写真を削除する</button>'
@@ -1294,7 +1262,7 @@ function renderVisitForm(placeId, visitId) {
 function renderData() {
   var html = '<button class="ghost" id="back">← 一覧へ戻る</button>'
     + '<div class="card"><h3 style="margin-top:0;">データ管理</h3>'
-    + '<div class="warn">記録はクラウド（Firebase）に保存され、Googleアカウントでログインした全員で共有されます。'
+    + '<div class="warn">記録はクラウド（Firebase）に保存され、このページを開いた全員で共有されます。'
     + '録音音声だけは各端末の中に保存されるため、JSONバックアップには含まれません。'
     + '名刺写真は記録に含まれ、JSONにも含まれます。JSONの読み込みで置き換えると、現在の共有データはすべて入れ替わります（この端末の録音も消えます）。</div>'
     + '<div class="row"><button class="primary grow" id="exp">JSONを書き出す（バックアップ）</button></div>'
@@ -1346,24 +1314,9 @@ function renderData() {
   });
 }
 
-/* ============ 起動（認証状態に応じて画面を切り替える） ============ */
-document.getElementById("logoutBtn").addEventListener("click", function () {
-  signOut(auth).catch(function () {});
-});
+/* ============ 起動（ログインなしでそのまま開始） ============ */
 fab.addEventListener("click", function () { go("placeForm", null); });
-onAuthStateChanged(auth, function (user) {
-  currentUser = user || null;
-  if (currentUser) {
-    view = { name: "home", placeId: null, cardId: null, visitId: null };
-    startListeners();
-    render();
-  } else {
-    stopListeners();
-    state = { destinations: [], cards: [], visits: [] };
-    view = { name: "login", placeId: null, cardId: null, visitId: null };
-    render();
-  }
-});
+startListeners();
 render();
 </script>
 </body>
