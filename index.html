@@ -32,6 +32,8 @@
   button:disabled{opacity:.45; cursor:not-allowed;}
   .fab{position:fixed; right:16px; bottom:20px; z-index:20; background:var(--accent); color:#fff;
     border:none; border-radius:999px; padding:14px 20px; font-weight:700; box-shadow:0 4px 14px rgba(0,0,0,.25);}
+  .rec-btn{width:100%; padding:16px; font-size:19px; font-weight:700; color:#fff;
+    background:var(--danger); border:1px solid var(--danger); border-radius:12px;}
   .chips{display:flex; gap:8px; flex-wrap:wrap; margin-bottom:12px;}
   .chip{border-radius:999px; padding:7px 14px; background:var(--chip); border:1px solid var(--line); font-size:14px;}
   .chip.on{background:var(--ink); color:#fff; border-color:var(--ink);}
@@ -111,9 +113,37 @@ function uid() {
 }
 function trimStr(x) { return typeof x === "string" ? x.trim() : ""; }
 function validCategory(cat) { return CATEGORIES.indexOf(cat) >= 0 ? cat : "行政"; }
-function validFeel(x) {
+function validFeel(x) { return normalizeFeel(x); }
+/* 感触を現行の3段階（3=手応えあり／2=ふつう／1=様子見）に寄せる。
+   文字列ラベルや範囲外の数値が来ても落ちないようにするための正規化。 */
+function normalizeFeel(x) {
+  if (typeof x === "string") {
+    var s = x.trim();
+    if (s === "手応えあり") return 3;
+    if (s === "関心あり" || s === "ふつう" || s === "普通") return 2;
+    if (s === "様子見" || s === "厳しい") return 1;
+    x = parseInt(s, 10);
+  }
   var f = parseInt(x, 10);
-  return (f >= 1 && f <= 3) ? f : 2;
+  if (isNaN(f)) return 2;
+  if (f >= 3) return 3;
+  if (f === 2) return 2;
+  return 1;
+}
+/* 旧ファイル版の4段階（4=手応えあり／3=関心あり／2=様子見／1=厳しい）を現行の3段階へ変換する */
+function mapLegacyFeel(x) {
+  if (typeof x === "string") {
+    var s2 = x.trim();
+    if (s2 === "手応えあり") return 3;
+    if (s2 === "関心あり" || s2 === "ふつう" || s2 === "普通") return 2;
+    if (s2 === "様子見" || s2 === "厳しい") return 1;
+    x = parseInt(s2, 10);
+  }
+  var g = parseInt(x, 10);
+  if (g === 4) return 3;
+  if (g === 3) return 2;
+  if (g === 2 || g === 1) return 1;
+  return 2;
 }
 
 /* Firestoreへ書くドキュメントの組み立て（作成用：createdAt付き） */
@@ -173,7 +203,7 @@ function buildVisitPatch(data) {
   return d;
 }
 function feelLabel(v) {
-  var f = FEELS.find(function (x) { return x.v === v; });
+  var f = FEELS.find(function (x) { return x.v === normalizeFeel(v); });
   return f ? f.label : "";
 }
 function catClass(cat) {
@@ -201,7 +231,7 @@ function normalizeImport(data) {
     });
     visits = (data.visits || []).map(function (v) {
       return { id: v.id, destinationId: v.placeId, date: v.date, metPerson: v.metPerson, visitor: v.visitor,
-        purpose: v.purpose, feel: v.feel >= 4 ? 3 : v.feel, feelNote: v.feelNote, points: v.points,
+        purpose: v.purpose, feel: mapLegacyFeel(v.feel), feelNote: v.feelNote, points: v.points,
         nextAction: v.nextAction, nextDate: v.nextDate, createdAt: v.createdAt };
     });
   }
@@ -319,6 +349,108 @@ function listAudio(visitId) {
 function deleteAudio(id) { return idbDelete("audio", id); }
 function deleteAudioForVisit(visitId) { return idbDeleteByIndex("audio", "visitId", visitId); }
 function clearAllAudio() { return idbClear("audio"); }
+
+/* ============ 録音エンジン（共通：ホーム／訪問記録フォームで共用） ============
+   MediaRecorderで録音し、対応ブラウザでは音声認識で文字起こしも並行する。
+   handlers: onTick(sec), onText(), onError(kind), onStop(result|null)
+   result: { blob, duration, transcript }（中断・失敗時は null） */
+function pickAudioMime() {
+  if (!window.MediaRecorder || !MediaRecorder.isTypeSupported) return "";
+  var cands = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg;codecs=opus", "audio/ogg"];
+  for (var i = 0; i < cands.length; i++) {
+    if (MediaRecorder.isTypeSupported(cands[i])) return cands[i];
+  }
+  return "";
+}
+function startSpeechRecognitionInto(collector, onText) {
+  var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) return null;
+  var recog;
+  try { recog = new SR(); } catch (e) { return null; }
+  recog.lang = "ja-JP";
+  recog.continuous = true;
+  recog.interimResults = true;
+  var stopped = false;
+  recog.onresult = function (ev) {
+    collector.handleResult(ev);
+    if (onText) onText();
+  };
+  recog.onend = function () { if (!stopped) { try { recog.start(); } catch (e) {} } };
+  recog.onerror = function (ev) {
+    if (ev.error === "not-allowed" || ev.error === "service-not-allowed") stopped = true;
+  };
+  try { recog.start(); } catch (e) { return null; }
+  return { stop: function () { stopped = true; try { recog.stop(); } catch (e) {} } };
+}
+function startRecordingSession(handlers) {
+  handlers = handlers || {};
+  var session = {
+    aborted: false, finished: false,
+    mr: null, stream: null, recog: null, timer: null,
+    collector: createTranscriptCollector(), startedAt: 0, chunks: []
+  };
+  function cleanup() {
+    if (session.timer) { clearInterval(session.timer); session.timer = null; }
+    if (session.recog) { session.recog.stop(); session.recog = null; }
+    if (session.stream) {
+      session.stream.getTracks().forEach(function (t) { t.stop(); });
+      session.stream = null;
+    }
+  }
+  function finish(result) {
+    if (session.finished) return;
+    session.finished = true;
+    cleanup();
+    if (handlers.onStop) handlers.onStop(result);
+  }
+  session.stop = function () {
+    if (session.mr && session.mr.state !== "inactive") { try { session.mr.stop(); } catch (e) {} }
+    else if (!session.mr) session.abort();
+  };
+  session.abort = function () {
+    session.aborted = true;
+    if (session.mr && session.mr.state !== "inactive") { try { session.mr.stop(); } catch (e) {} }
+    else finish(null);
+  };
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) {
+    finish(null);
+    if (handlers.onError) handlers.onError("unsupported");
+    return session;
+  }
+  navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
+    if (session.finished || session.aborted) {
+      stream.getTracks().forEach(function (t) { t.stop(); });
+      finish(null);
+      return;
+    }
+    session.stream = stream;
+    var mime = pickAudioMime();
+    var mr;
+    try { mr = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined); }
+    catch (e) { mr = new MediaRecorder(stream); }
+    session.mr = mr;
+    session.recog = startSpeechRecognitionInto(session.collector, function () {
+      if (handlers.onText) handlers.onText();
+    });
+    mr.ondataavailable = function (e) { if (e.data && e.data.size) session.chunks.push(e.data); };
+    mr.onstop = function () {
+      if (session.aborted) { finish(null); return; }
+      var blob = new Blob(session.chunks, { type: mr.mimeType || mime || "audio/webm" });
+      var dur = (Date.now() - session.startedAt) / 1000;
+      finish({ blob: blob, duration: dur, transcript: session.collector.text() });
+    };
+    session.startedAt = Date.now();
+    session.timer = setInterval(function () {
+      if (handlers.onTick) handlers.onTick((Date.now() - session.startedAt) / 1000);
+    }, 500);
+    if (handlers.onTick) handlers.onTick(0);
+    try { mr.start(1000); } catch (e) { finish(null); }
+  }).catch(function () {
+    if (handlers.onError) handlers.onError("permission");
+    finish(null);
+  });
+  return session;
+}
 
 /* ============ Firebase データ層（ログインなし・Firestore共有） ============ */
 var fbApp = initializeApp(firebaseConfig);
@@ -463,6 +595,8 @@ var app = document.getElementById("app");
 var fab = document.getElementById("fabAdd");
 var mediaUrls = [];
 var activeRecAbort = null;
+var homeRec = { session: null, pending: null };
+var pendingVisitAudio = null;
 function releaseMediaUrls() {
   mediaUrls.forEach(function (u) { try { URL.revokeObjectURL(u); } catch (e) {} });
   mediaUrls = [];
@@ -495,6 +629,10 @@ function onStateChanged() {
 
 function render() {
   if (typeof activeRecAbort === "function") { activeRecAbort(); }
+  if (view.name !== "home" && homeRec.session) {
+    homeRec.session.abort();
+    homeRec.session = null;
+  }
   releaseMediaUrls();
   fab.classList.toggle("hidden", view.name !== "home");
   if (view.name === "home") renderHome();
@@ -505,9 +643,131 @@ function render() {
   else if (view.name === "data") renderData();
 }
 
+/* ホーム画面の録音カード（状態はモジュール変数 homeRec に保持し、再描画でも録音を継続できる） */
+function renderHomeRecCard() {
+  var html = '<div class="card" id="home_rec_card">';
+  if (homeRec.session) {
+    html += '<div class="row"><span class="rec-live grow" id="home_rec_status">録音中 0:00</span>'
+      + '<button type="button" id="home_rec_stop" style="border-color:var(--danger); color:var(--danger); font-weight:700;">■ 停止</button></div>'
+      + '<div id="home_rec_live" class="transcript hidden"></div>'
+      + '<div class="muted" style="margin-top:6px;">録音音声はこの端末に保存されます。停止したあと、付ける訪問記録を選べます。</div>';
+  } else if (homeRec.pending) {
+    var pa = homeRec.pending;
+    html += '<div class="small"><strong>録音が終わりました</strong>（' + fmtDur(pa.duration) + '）　付ける訪問記録を選んでください</div>'
+      + '<audio controls src="' + pa.url + '"></audio>'
+      + (pa.transcript ? '<div class="transcript">' + esc(pa.transcript) + "</div>" : "");
+    var allVisits = [];
+    state.destinations.forEach(function (p) {
+      visitsOf(state, p.id).forEach(function (v) { allVisits.push({ v: v, p: p }); });
+    });
+    allVisits.sort(function (a, b) { return (b.v.date || "").localeCompare(a.v.date || ""); });
+    if (allVisits.length) {
+      html += '<label>既存の訪問記録に付ける</label><select id="home_attach_visit">'
+        + allVisits.map(function (x) {
+          return '<option value="' + x.v.id + '">' + esc(x.p.name) + '／' + esc(fmtDate(x.v.date))
+            + (x.v.metPerson ? '／' + esc(x.v.metPerson) : "") + "</option>";
+        }).join("") + "</select>"
+        + '<div class="row" style="margin-top:8px;"><button type="button" class="primary grow" id="home_attach_btn">この訪問記録に付ける</button></div>';
+    }
+    if (state.destinations.length) {
+      html += '<label>新しく訪問記録を作って付ける</label><select id="home_attach_dest">'
+        + state.destinations.map(function (p) {
+          return '<option value="' + p.id + '">' + esc(p.name) + "</option>";
+        }).join("") + "</select>"
+        + '<div class="row" style="margin-top:8px;"><button type="button" class="grow" id="home_new_btn">訪問先を選んで記録を作成</button></div>';
+    }
+    if (!allVisits.length && !state.destinations.length) {
+      html += '<div class="muted" style="margin-top:8px;">付ける先がありません。先に訪問先を追加してください。</div>';
+    }
+    html += '<div class="row" style="margin-top:10px;"><button type="button" class="ghost" id="home_rec_discard" style="color:var(--danger);">この録音を破棄</button></div>';
+  } else {
+    html += '<button type="button" class="rec-btn" id="home_rec_start">● 録音する</button>'
+      + '<div class="muted" style="margin-top:6px;">面談をその場で録音できます。停止したあと、付ける訪問記録を選べます（音声はこの端末に保存されます）。</div>';
+  }
+  html += "</div>";
+  return html;
+}
+function attachHomeRecHandlers() {
+  var startBtn = document.getElementById("home_rec_start");
+  if (startBtn) startBtn.addEventListener("click", startHomeRecording);
+  var stopBtn = document.getElementById("home_rec_stop");
+  if (stopBtn) stopBtn.addEventListener("click", function () {
+    if (homeRec.session) homeRec.session.stop();
+  });
+  var attachBtn = document.getElementById("home_attach_btn");
+  if (attachBtn) attachBtn.addEventListener("click", function () {
+    var sel = document.getElementById("home_attach_visit");
+    var pa = homeRec.pending;
+    if (!sel || !sel.value || !pa) return;
+    var vid = sel.value;
+    attachBtn.disabled = true;
+    saveAudioRecord(vid, pa.blob, pa.duration, pa.transcript).then(function () {
+      try { URL.revokeObjectURL(pa.url); } catch (e) {}
+      homeRec.pending = null;
+      var v = state.visits.find(function (x) { return x.id === vid; });
+      if (v) go("place", v.destinationId);
+      else { alert("録音を付けました。"); render(); }
+    }).catch(function () {
+      attachBtn.disabled = false;
+      alert("録音の保存に失敗しました。");
+    });
+  });
+  var newBtn = document.getElementById("home_new_btn");
+  if (newBtn) newBtn.addEventListener("click", function () {
+    var sel = document.getElementById("home_attach_dest");
+    if (!sel || !sel.value || !homeRec.pending) return;
+    pendingVisitAudio = homeRec.pending;
+    homeRec.pending = null;
+    view = { name: "visitForm", placeId: sel.value, cardId: null, visitId: null };
+    render();
+  });
+  var discardBtn = document.getElementById("home_rec_discard");
+  if (discardBtn) discardBtn.addEventListener("click", function () {
+    if (!confirm("この録音を破棄しますか？")) return;
+    if (homeRec.pending) {
+      try { URL.revokeObjectURL(homeRec.pending.url); } catch (e) {}
+      homeRec.pending = null;
+    }
+    render();
+  });
+}
+function startHomeRecording() {
+  if (homeRec.session) return;
+  var session = startRecordingSession({
+    onTick: function (sec) {
+      var el = document.getElementById("home_rec_status");
+      if (el) el.textContent = "録音中 " + fmtDur(sec);
+    },
+    onText: function () {
+      var el = document.getElementById("home_rec_live");
+      if (el) {
+        el.classList.remove("hidden");
+        el.textContent = session.collector.text();
+      }
+    },
+    onError: function (kind) {
+      if (kind === "unsupported") alert("このブラウザは録音に対応していません。Chrome / Edge などでお試しください。");
+      else if (kind === "permission") alert("マイクの許可が得られませんでした。ブラウザの設定でマイクを許可してください。");
+    },
+    onStop: function (result) {
+      if (homeRec.session === session) homeRec.session = null;
+      if (result) {
+        homeRec.pending = {
+          blob: result.blob, duration: result.duration,
+          transcript: result.transcript, url: URL.createObjectURL(result.blob)
+        };
+      }
+      if (view.name === "home") render();
+    }
+  });
+  homeRec.session = session.finished ? null : session;
+  if (view.name === "home") render();
+}
+
 function renderHome() {
   var cats = ["すべて"].concat(CATEGORIES);
   var html = "";
+  html += renderHomeRecCard();
   html += '<div class="chips">' + cats.map(function (c) {
     return '<button class="chip' + (homeFilter.cat === c ? " on" : "") + '" data-cat="' + esc(c) + '">' + esc(c) + "</button>";
   }).join("") + "</div>";
@@ -546,7 +806,7 @@ function renderHome() {
         : "")
       + '<div class="small" style="margin-top:6px;">'
       + (last
-        ? '最終訪問：' + fmtDate(last.date) + '　<span class="feel f' + last.feel + '">感触：' + esc(feelLabel(last.feel)) + "</span>　（全" + vs.length + "回）"
+        ? '最終訪問：' + fmtDate(last.date) + '　<span class="feel f' + normalizeFeel(last.feel) + '">感触：' + esc(feelLabel(last.feel)) + "</span>　（全" + vs.length + "回）"
         : "訪問記録はまだありません")
       + "</div>"
       + (next && next.nextDate >= todayStr()
@@ -568,6 +828,7 @@ function renderHome() {
     q2.focus(); q2.setSelectionRange(pos, pos);
   });
   document.getElementById("toData").addEventListener("click", function () { go("data"); });
+  attachHomeRecHandlers();
   app.querySelectorAll("[data-place]").forEach(function (el) {
     el.addEventListener("click", function () { go("place", el.getAttribute("data-place")); });
   });
@@ -654,7 +915,7 @@ function renderPlace(id) {
     html += '<div class="card"><div class="timeline">';
     visits.forEach(function (v) {
       html += '<div class="visit"><h4>' + fmtDate(v.date)
-        + '　<span class="feel f' + v.feel + '">' + esc(feelLabel(v.feel)) + "</span></h4>"
+        + '　<span class="feel f' + normalizeFeel(v.feel) + '">' + esc(feelLabel(v.feel)) + "</span></h4>"
         + (v.metPerson ? '<div class="small">面会相手：' + esc(v.metPerson) + "</div>" : "")
         + (v.visitor ? '<div class="small">訪問者：' + esc(v.visitor) + "</div>" : "")
         + (v.purpose ? '<div class="small">目的：' + esc(v.purpose) + "</div>" : "")
@@ -1019,7 +1280,7 @@ function fileToResizedDataURL(file) {
 function renderVisitForm(placeId, visitId) {
   var v = visitId ? state.visits.find(function (x) { return x.id === visitId; }) : null;
   var contacts = cardsOf(state, placeId);
-  var curFeel = v ? v.feel : 2;
+  var curFeel = v ? normalizeFeel(v.feel) : 2;
   var html = '<div class="card"><h3 style="margin-top:0;">' + (v ? "訪問記録を編集" : "訪問を記録する") + "</h3>"
     + '<label>訪問日</label><input id="v_date" type="date" value="' + esc(v ? v.date : todayStr()) + '">'
     + '<label>面会相手</label><input id="v_met" list="contactNames" value="' + esc(v ? v.metPerson : "") + '" placeholder="名刺から選ぶか、そのまま入力">'
@@ -1065,6 +1326,11 @@ function renderVisitForm(placeId, visitId) {
 
   /* ---- 面談の録音（MediaRecorder＋音声認識で文字起こし） ---- */
   var pendingAudios = [];
+  if (pendingVisitAudio && !v) {
+    /* ホーム画面で録音した音声を、新規の訪問記録へ受け渡す */
+    pendingAudios.push(pendingVisitAudio);
+    pendingVisitAudio = null;
+  }
   var recStartBtn = document.getElementById("rec_start");
   var recStopBtn = document.getElementById("rec_stop");
   var recStatusEl = document.getElementById("rec_status");
@@ -1130,98 +1396,50 @@ function renderVisitForm(placeId, visitId) {
     });
   }
   renderSavedAudios();
-
-  function pickAudioMime() {
-    if (!window.MediaRecorder || !MediaRecorder.isTypeSupported) return "";
-    var cands = ["audio/webm;codecs=opus", "audio/webm", "audio/mp4", "audio/ogg;codecs=opus", "audio/ogg"];
-    for (var i = 0; i < cands.length; i++) {
-      if (MediaRecorder.isTypeSupported(cands[i])) return cands[i];
-    }
-    return "";
-  }
-  function startSpeechRecognition(collector) {
-    var SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (!SR) return null;
-    var recog;
-    try { recog = new SR(); } catch (e) { return null; }
-    recog.lang = "ja-JP";
-    recog.continuous = true;
-    recog.interimResults = true;
-    var stopped = false;
-    recog.onresult = function (ev) {
-      collector.handleResult(ev);
-      recLiveEl.classList.remove("hidden");
-      recLiveEl.textContent = collector.text();
-    };
-    recog.onend = function () { if (!stopped) { try { recog.start(); } catch (e) {} } };
-    recog.onerror = function (ev) {
-      if (ev.error === "not-allowed" || ev.error === "service-not-allowed") stopped = true;
-    };
-    try { recog.start(); } catch (e) { return null; }
-    return { stop: function () { stopped = true; try { recog.stop(); } catch (e) {} } };
-  }
+  if (pendingAudios.length) renderPendingAudios();
 
   var currentSession = null;
   recStartBtn.addEventListener("click", function () {
-    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) {
-      alert("このブラウザは録音に対応していません。Chrome / Edge などでお試しください。");
-      return;
-    }
+    if (currentSession) return;
     recStartBtn.disabled = true;
-    navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
-      if (view.name !== "visitForm") { stream.getTracks().forEach(function (t) { t.stop(); }); recStartBtn.disabled = false; return; }
-      var mime = pickAudioMime();
-      var mr;
-      try { mr = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined); }
-      catch (e) { mr = new MediaRecorder(stream); }
-      var session = {
-        mr: mr, stream: stream, chunks: [], aborted: false,
-        startedAt: Date.now(), collector: createTranscriptCollector(), recog: null, timer: null
-      };
-      currentSession = session;
-      session.recog = startSpeechRecognition(session.collector);
-      mr.ondataavailable = function (e) { if (e.data && e.data.size) session.chunks.push(e.data); };
-      mr.onstop = function () {
-        clearInterval(session.timer);
-        session.stream.getTracks().forEach(function (t) { t.stop(); });
-        if (session.recog) session.recog.stop();
+    var session = startRecordingSession({
+      onTick: function (sec) {
+        recStatusEl.textContent = "録音中 " + fmtDur(sec);
+      },
+      onText: function () {
+        recLiveEl.classList.remove("hidden");
+        recLiveEl.textContent = session.collector.text();
+      },
+      onError: function (kind) {
+        if (kind === "unsupported") alert("このブラウザは録音に対応していません。Chrome / Edge などでお試しください。");
+        else if (kind === "permission") alert("マイクの許可が得られませんでした。ブラウザの設定でマイクを許可してください。");
+      },
+      onStop: function (result) {
         if (currentSession === session) currentSession = null;
         activeRecAbort = null;
         recStartBtn.disabled = false;
         recStopBtn.disabled = true;
         recStatusEl.textContent = "";
         recStatusEl.classList.remove("rec-live");
-        if (session.aborted) return;
-        var blob = new Blob(session.chunks, { type: mr.mimeType || mime || "audio/webm" });
-        var dur = (Date.now() - session.startedAt) / 1000;
-        pendingAudios.push({ blob: blob, duration: dur, transcript: session.collector.text(), url: URL.createObjectURL(blob) });
+        if (!result) return;
+        pendingAudios.push({
+          blob: result.blob, duration: result.duration,
+          transcript: result.transcript, url: URL.createObjectURL(result.blob)
+        });
         renderPendingAudios();
-      };
-      session.timer = setInterval(function () {
-        recStatusEl.textContent = "録音中 " + fmtDur((Date.now() - session.startedAt) / 1000);
-      }, 500);
-      recStatusEl.textContent = "録音中 0:00";
-      recStatusEl.classList.add("rec-live");
-      recLiveEl.classList.add("hidden");
-      recLiveEl.textContent = "";
-      recStopBtn.disabled = false;
-      activeRecAbort = function () {
-        session.aborted = true;
-        clearInterval(session.timer);
-        if (session.recog) session.recog.stop();
-        session.stream.getTracks().forEach(function (t) { t.stop(); });
-        if (mr.state !== "inactive") { try { mr.stop(); } catch (e) {} }
-      };
-      mr.start(1000);
-    }).catch(function () {
-      recStartBtn.disabled = false;
-      alert("マイクの許可が得られませんでした。ブラウザの設定でマイクを許可してください。");
+      }
     });
+    if (session.finished) { recStartBtn.disabled = false; return; }
+    currentSession = session;
+    activeRecAbort = function () { session.abort(); };
+    recStatusEl.textContent = "録音中 0:00";
+    recStatusEl.classList.add("rec-live");
+    recLiveEl.classList.add("hidden");
+    recLiveEl.textContent = "";
+    recStopBtn.disabled = false;
   });
   recStopBtn.addEventListener("click", function () {
-    var s = currentSession;
-    if (!s) return;
-    if (s.mr.state !== "inactive") { try { s.mr.stop(); } catch (e) {} }
+    if (currentSession) currentSession.stop();
   });
 
   document.getElementById("cancel").addEventListener("click", function () { go("place", placeId); });
