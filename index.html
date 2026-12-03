@@ -110,6 +110,11 @@ var FEELS = [
 var PURPOSES = ["挨拶・顔つなぎ", "相談・調整", "情報提供・依頼"];
 /* 会話の要点にタップで追記できるよく使うフレーズ */
 var POINT_PHRASES = ["担当者と面会できた", "資料を渡した", "前向きな反応だった", "担当者不在だった", "次回に持ち越しになった"];
+/* AI要約（Cloud Functions経由）。URLは関数のデプロイ後にここへ差し込む。
+   プレースホルダのままでは「準備中」として動作する */
+var SUMMARY_FUNCTION_URL = "https://asia-northeast1-outreach-visit-log.cloudfunctions.net/summarize";
+/* AI要約の合言葉を端末に保存するlocalStorageのキー */
+var ACCESS_CODE_KEY = "outreachVisitLogSummaryCode";
 var COLLECTIONS = ["destinations", "cards", "visits"];
 
 function uid() {
@@ -284,6 +289,60 @@ function createTranscriptCollector() {
     finalText: function () { return finals.trim(); }
   };
 }
+
+/* ============ AI要約：純粋ヘルパー（テスト対象） ============ */
+/* 関数URLが差し込み済みかどうか（プレースホルダや空なら未準備） */
+function summaryUrlReady(url) {
+  return typeof url === "string" && !!url.trim() && url !== "https://asia-northeast1-outreach-visit-log.cloudfunctions.net/summarize";
+}
+/* 合言葉の読み書き（storageは localStorage 互換オブジェクト。無い・失敗時は空扱い） */
+function readAccessCode(storage) {
+  try { return storage ? (storage.getItem(ACCESS_CODE_KEY) || "") : ""; }
+  catch (e) { return ""; }
+}
+function writeAccessCode(storage, code) {
+  try { if (storage) storage.setItem(ACCESS_CODE_KEY, typeof code === "string" ? code : ""); }
+  catch (e) {}
+}
+/* 要約リクエストの組み立て */
+function buildSummaryRequest(transcript, accessCode) {
+  return {
+    transcript: typeof transcript === "string" ? transcript : "",
+    accessCode: typeof accessCode === "string" ? accessCode : ""
+  };
+}
+/* 要約を「会話の要点」の末尾に追記する（既存文があれば改行でつなぐ） */
+function applySummaryToPoints(points, summary) {
+  var s = typeof summary === "string" ? summary.trim() : "";
+  if (!s) return typeof points === "string" ? points : "";
+  var p = typeof points === "string" ? points.replace(/\s+$/, "") : "";
+  return p ? p + "\n" + s : s;
+}
+/* 要約APIを呼ぶ。fetchImpl は (url, options) => Promise<Response> 互換。
+   成功時は要約文字列、失敗時は Error（.status にHTTPステータス）を投げる */
+function requestSummary(url, fetchImpl, transcript, accessCode) {
+  var body = buildSummaryRequest(transcript, accessCode);
+  if (!body.transcript.trim()) {
+    return Promise.reject(new Error("文字起こしがありません"));
+  }
+  return fetchImpl(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body)
+  }).then(function (res) {
+    return res.json().catch(function () { return null; }).then(function (json) {
+      if (!res.ok) {
+        var err = new Error(json && json.error ? json.error : ("要約に失敗しました（" + res.status + "）"));
+        err.status = res.status;
+        throw err;
+      }
+      var summary = json && typeof json.summary === "string" ? json.summary.trim() : "";
+      if (!summary) throw new Error("要約が返りませんでした");
+      return summary;
+    });
+  });
+}
+/* ============ AI要約：純粋ヘルパーここまで ============ */
 
 /* ============ メディア層（IndexedDB：録音音声のみ端末内保存） ============
    録音音声は共有せず、この端末の IndexedDB に保存する。
@@ -921,6 +980,49 @@ function onStateChanged() {
   if (view.name === "home" || view.name === "place" || view.name === "data") render();
 }
 
+/* ---- AI要約：合言葉の保存（この端末のlocalStorage）と呼び出し ---- */
+function defaultStorage() {
+  try { return window.localStorage; } catch (e) { return null; }
+}
+function getAccessCode() { return readAccessCode(defaultStorage()); }
+function setAccessCode(code) { writeAccessCode(defaultStorage(), code); }
+/* 合言葉を返す。未保存なら初回だけ入力を求めて保存する（キャンセル時は ""） */
+function ensureAccessCode() {
+  var code = getAccessCode();
+  if (code) return code;
+  var input = window.prompt("AI要約の合言葉を入れてください（初回のみ。この端末に保存されます）");
+  if (input == null) return "";
+  code = input.trim();
+  if (code) setAccessCode(code);
+  return code;
+}
+/* 文字起こしからAI要約を作り、成功したら onSummary(summary) を呼ぶ。
+   btn があれば実行中は無効化して文言を変える */
+function runSummaryFlow(transcript, btn, onSummary) {
+  if (!summaryUrlReady(SUMMARY_FUNCTION_URL)) {
+    alert("AI要約はまだ準備中です。");
+    return;
+  }
+  if (!transcript || !transcript.trim()) { alert("文字起こしがありません。"); return; }
+  var code = ensureAccessCode();
+  if (!code) return;
+  var oldLabel = btn ? btn.textContent : "";
+  if (btn) { btn.disabled = true; btn.textContent = "要約を作っています…"; }
+  requestSummary(SUMMARY_FUNCTION_URL, function (u, o) { return fetch(u, o); }, transcript, code)
+    .then(function (summary) { onSummary(summary); })
+    .catch(function (e) {
+      if (e && e.status === 401) {
+        setAccessCode("");
+        alert("合言葉が違うようです。次に使うとき、入れ直せます。");
+      } else {
+        alert("要約を作れませんでした：" + (e && e.message ? e.message : e));
+      }
+    })
+    .then(function () {
+      if (btn && document.contains(btn)) { btn.disabled = false; btn.textContent = oldLabel; }
+    });
+}
+
 function render() {
   if (typeof activeRecAbort === "function") { activeRecAbort(); }
   if (view.name !== "home" && homeRec.session) {
@@ -1305,12 +1407,50 @@ function renderPlace(id) {
         return '<div style="margin-top:6px;"><div class="small"><strong>録音（この端末）</strong> ' + esc(fmtDateTime(r.createdAt)) + '（' + fmtDur(r.duration) + '）</div>'
           + '<audio controls src="' + url + '"></audio>'
           + (r.transcript ? '<div class="transcript">文字起こし：' + esc(r.transcript) + "</div>" : "")
+          + (r.transcript ? '<button type="button" class="ghost" data-summary-audio="' + r.id + '">AI要約を作る</button>'
+            + '<div data-summary-box="' + r.id + '"></div>' : "")
           + '<button class="ghost" data-del-audio="' + r.id + '" style="color:var(--danger);">録音を削除</button></div>';
       }).join("");
       box.querySelectorAll("[data-del-audio]").forEach(function (b) {
         b.addEventListener("click", function () {
           if (!confirm("この録音を削除しますか？")) return;
           deleteAudio(b.getAttribute("data-del-audio")).then(function () { render(); });
+        });
+      });
+      /* AI要約：作った要約をその場に表示し、「会話の要点」へ追記できるようにする */
+      var recById = {};
+      recs.forEach(function (r) { recById[r.id] = r; });
+      var summaryByAudio = {};
+      box.querySelectorAll("[data-summary-audio]").forEach(function (b) {
+        b.addEventListener("click", function () {
+          var r = recById[b.getAttribute("data-summary-audio")];
+          if (!r) return;
+          runSummaryFlow(r.transcript, b, function (summary) {
+            summaryByAudio[r.id] = summary;
+            var sbox = box.querySelector('[data-summary-box="' + r.id + '"]');
+            if (!sbox) return;
+            sbox.innerHTML = '<div class="transcript">要約：' + esc(summary) + "</div>"
+              + '<button type="button" class="ghost" data-apply-summary="' + r.id + '">この要約を会話の要点に追記する</button>';
+            sbox.querySelector("[data-apply-summary]").addEventListener("click", function () {
+              var applyBtn = this;
+              var v = state.visits.find(function (x) { return x.id === vid; });
+              var s = summaryByAudio[r.id];
+              if (!v) { alert("訪問記録が見つかりませんでした。"); return; }
+              if (!s) return;
+              applyBtn.disabled = true;
+              updateVisit(v.id, {
+                date: v.date, metPerson: v.metPerson, visitor: v.visitor,
+                purpose: v.purpose, feel: v.feel, feelNote: v.feelNote,
+                points: applySummaryToPoints(v.points, s),
+                nextAction: v.nextAction, nextDate: v.nextDate
+              }).then(function () {
+                alert("会話の要点に追記しました。");
+              }).catch(function (e) {
+                applyBtn.disabled = false;
+                alert("追記できませんでした：" + (e && e.message ? e.message : e));
+              });
+            });
+          });
         });
       });
     });
@@ -1709,13 +1849,20 @@ function renderVisitForm(placeId, visitId) {
     ta.value = (ta.value ? ta.value.replace(/\s+$/, "") + "\n" : "") + text;
     alert("文字起こしを「会話の要点」に入れました。");
   }
+  function appendSummaryToPoints(text) {
+    if (!text) return;
+    var ta = document.getElementById("v_points");
+    ta.value = applySummaryToPoints(ta.value, text);
+    alert("AI要約を「会話の要点」に入れました。");
+  }
   function renderPendingAudios() {
     recPendingEl.innerHTML = pendingAudios.map(function (pa, i) {
       return '<div style="margin-top:10px;"><div class="small"><strong>録音（まだ保存していません）</strong>（' + fmtDur(pa.duration) + '）'
         + '　このまま「保存する」を押すと、この端末に残ります</div>'
         + '<audio controls src="' + pa.url + '"></audio>'
         + (pa.transcript ? '<div class="transcript">' + esc(pa.transcript) + "</div>"
-          + '<button type="button" class="ghost" data-pending-points="' + i + '">この文字起こしを要点に入れる</button>' : "")
+          + '<button type="button" class="ghost" data-pending-points="' + i + '">この文字起こしを要点に入れる</button>'
+          + '<button type="button" class="ghost" data-pending-summary="' + i + '">AI要約を作る</button>' : "")
         + '<button type="button" class="ghost" data-pending-del="' + i + '" style="color:var(--danger);">この録音を破棄</button></div>';
     }).join("");
     recPendingEl.querySelectorAll("[data-pending-del]").forEach(function (b) {
@@ -1733,6 +1880,13 @@ function renderVisitForm(placeId, visitId) {
         appendTranscriptToPoints(pendingAudios[parseInt(b.getAttribute("data-pending-points"), 10)].transcript);
       });
     });
+    recPendingEl.querySelectorAll("[data-pending-summary]").forEach(function (b) {
+      b.addEventListener("click", function () {
+        var pa = pendingAudios[parseInt(b.getAttribute("data-pending-summary"), 10)];
+        if (!pa) return;
+        runSummaryFlow(pa.transcript, b, appendSummaryToPoints);
+      });
+    });
   }
   function renderSavedAudios() {
     if (!v || !recSavedEl) return;
@@ -1745,7 +1899,8 @@ function renderVisitForm(placeId, visitId) {
         return '<div class="rec-box"><div class="small"><strong>録音（この端末）</strong> ' + esc(fmtDateTime(r.createdAt)) + '（' + fmtDur(r.duration) + '）</div>'
           + '<audio controls src="' + url + '"></audio>'
           + (r.transcript ? '<div class="transcript">' + esc(r.transcript) + "</div>"
-            + '<button type="button" class="ghost" data-saved-points="' + r.id + '">この文字起こしを要点に入れる</button>' : "")
+            + '<button type="button" class="ghost" data-saved-points="' + r.id + '">この文字起こしを要点に入れる</button>'
+            + '<button type="button" class="ghost" data-saved-summary="' + r.id + '">AI要約を作る</button>' : "")
           + '<button type="button" class="ghost" data-saved-del="' + r.id + '" style="color:var(--danger);">この録音を削除</button></div>';
       }).join("");
       recSavedEl.querySelectorAll("[data-saved-del]").forEach(function (b) {
@@ -1758,6 +1913,13 @@ function renderVisitForm(placeId, visitId) {
         b.addEventListener("click", function () {
           var r = byId[b.getAttribute("data-saved-points")];
           if (r) appendTranscriptToPoints(r.transcript);
+        });
+      });
+      recSavedEl.querySelectorAll("[data-saved-summary]").forEach(function (b) {
+        b.addEventListener("click", function () {
+          var r = byId[b.getAttribute("data-saved-summary")];
+          if (!r) return;
+          runSummaryFlow(r.transcript, b, appendSummaryToPoints);
         });
       });
     });
@@ -1859,6 +2021,8 @@ function renderData() {
     + '<div class="row" style="margin-top:10px;"><button class="grow" id="expCsv">スプレッドシート用に書き出す（CSV）</button></div>'
     + '<div class="row" style="margin-top:10px;"><button class="grow" id="expCardsCsv">名刺一覧を書き出す（CSV）</button></div>'
     + '<p class="muted">CSVは訪問記録を1行ずつ並べた表です。名刺一覧のCSVは、名刺を1件ずつ並べた表です。ExcelやGoogleスプレッドシートで開けます（このアプリへの読み込みには使えません）。</p>'
+    + '<div class="row" style="margin-top:10px;"><button class="grow" id="sumCode">AI要約の合言葉を変更</button></div>'
+    + '<p class="muted">合言葉はこの端末にだけ保存されます（今は' + (getAccessCode() ? "設定済み" : "未設定") + '）。AI要約は' + (summaryUrlReady(SUMMARY_FUNCTION_URL) ? "使えます" : "まだ準備中です") + '。</p>'
     + '<div class="row" style="margin-top:10px;"><button class="grow" id="imp">JSONを読み込む（復元）</button></div>'
     + '<div class="row" style="margin-top:10px;"><button class="danger grow" id="wipe">すべてのデータを消す</button></div>'
     + '<p class="muted">登録件数：訪問先 ' + state.destinations.length + "件 ／ 名刺 " + state.cards.length + "件 ／ 訪問記録 " + state.visits.length + "件</p>"
@@ -1888,6 +2052,13 @@ function renderData() {
     a.download = "outreach-cards-" + todayStr().replace(/-/g, "") + ".csv";
     a.click();
     setTimeout(function () { URL.revokeObjectURL(a.href); }, 2000);
+  });
+  document.getElementById("sumCode").addEventListener("click", function () {
+    var input = window.prompt("AI要約の合言葉を入れてください（空にすると消去します）", getAccessCode());
+    if (input == null) return;
+    setAccessCode(input.trim());
+    alert(input.trim() ? "合言葉を保存しました。" : "合言葉を消しました。");
+    render();
   });
   var fileInput = document.getElementById("importFile");
   document.getElementById("imp").addEventListener("click", function () { fileInput.click(); });
