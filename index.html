@@ -64,6 +64,10 @@
   .transcript{background:var(--chip); border-radius:9px; padding:8px 10px; font-size:13px; white-space:pre-wrap; margin-top:6px;}
   audio{width:100%; margin-top:6px;}
   .thumb{max-width:200px; border-radius:9px; margin-top:8px; display:block;}
+  .ocr-filled{background:#fdf6dd; border-color:#c9a227;}
+  .ocr-status{font-size:13px; margin-top:8px; white-space:pre-wrap;}
+  .ocr-bar{height:8px; background:var(--chip); border-radius:99px; overflow:hidden; margin-top:6px;}
+  .ocr-bar > div{height:100%; background:var(--accent); width:0%; transition:width .2s;}
   .empty{color:var(--sub); text-align:center; padding:26px 10px; font-size:14px;}
   .login-wrap{max-width:420px; margin:40px auto 0; text-align:center;}
   a{color:var(--accent);}
@@ -757,10 +761,13 @@ function renderCardForm(placeId, cardId) {
     + '<label>メール</label><input id="c_email" value="' + esc(c ? c.email : "") + '" inputmode="email">'
     + '<label>メモ</label><textarea id="c_note">' + esc(c ? c.note : "") + "</textarea>"
     + '<label>名刺の写真</label>'
-    + '<div class="warn">写真は長辺1280pxに縮小して、記録と一緒にクラウドへ保存され、ログインした全員に共有されます。</div>'
+    + '<div class="warn">写真は長辺1280pxに縮小して、記録と一緒にクラウドへ保存され、ログインした全員に共有されます。写真を選ぶと、写っている文字を自動で読み取り、氏名・電話などを候補として入力します（読み取りは端末内で行い、あとから手で直せます）。</div>'
     + '<input id="c_photo" type="file" accept="image/*">'
     + '<img id="c_photo_prev" class="thumb' + (c && c.photo ? "" : " hidden") + '" alt="名刺の写真"' + (c && c.photo ? ' src="' + c.photo + '"' : "") + '>'
     + '<button type="button" class="ghost' + (c && c.photo ? "" : " hidden") + '" id="c_photo_remove" style="color:var(--danger);">写真を削除する</button>'
+    + '<button type="button" class="ghost' + (c && c.photo ? "" : " hidden") + '" id="c_ocr_btn">写真から文字を読み取る</button>'
+    + '<div class="ocr-bar hidden" id="c_ocr_barwrap"><div id="c_ocr_bar"></div></div>'
+    + '<div id="c_ocr_status" class="ocr-status hidden"></div>'
     + '<div class="row" style="margin-top:16px;"><button class="primary grow" id="save">保存する</button>'
     + '<button id="cancel">戻る</button></div>'
     + (c ? '<div style="margin-top:18px;"><button class="danger" id="del">この名刺を削除</button></div>' : "")
@@ -779,15 +786,65 @@ function renderCardForm(placeId, cardId) {
       photoPrev.src = dataUrl;
       photoPrev.classList.remove("hidden");
       photoRemoveBtn.classList.remove("hidden");
+      ocrBtn.classList.remove("hidden");
+      runCardOcr();
     }).catch(function () {
       alert("写真を読み込めませんでした。別の写真でお試しください。");
     });
   });
   photoRemoveBtn.addEventListener("click", function () {
     photoState.dataUrl = ""; photoState.changed = true;
+    ocrRunId++;
     photoPrev.classList.add("hidden");
     photoRemoveBtn.classList.add("hidden");
+    ocrBtn.classList.add("hidden");
+    ocrBarWrap.classList.add("hidden");
+    setOcrStatus("");
     document.getElementById("c_photo").value = "";
+  });
+
+  /* ---- 名刺OCR：写真から文字を読み取り、候補を入力欄へ ---- */
+  var ocrBtn = document.getElementById("c_ocr_btn");
+  var ocrStatus = document.getElementById("c_ocr_status");
+  var ocrBarWrap = document.getElementById("c_ocr_barwrap");
+  var ocrBar = document.getElementById("c_ocr_bar");
+  var ocrRunId = 0;
+  function setOcrStatus(msg) {
+    if (!msg) { ocrStatus.classList.add("hidden"); ocrStatus.textContent = ""; return; }
+    ocrStatus.textContent = msg;
+    ocrStatus.classList.remove("hidden");
+  }
+  function runCardOcr() {
+    if (!photoState.dataUrl) return;
+    var myRun = ++ocrRunId;
+    ocrBtn.disabled = true;
+    setOcrStatus("写真から文字を読み取っています…（初回は少し時間がかかります）");
+    ocrBarWrap.classList.remove("hidden");
+    ocrBar.style.width = "0%";
+    recognizeCardText(photoState.dataUrl, function (p) {
+      if (myRun === ocrRunId) ocrBar.style.width = Math.round((p || 0) * 100) + "%";
+    }).then(function (text) {
+      if (myRun !== ocrRunId) return;
+      ocrBarWrap.classList.add("hidden");
+      var filled = applyOcrToCardForm(parseBusinessCard(text || ""));
+      if (filled.length) {
+        setOcrStatus("読み取り結果を入力しました：" + filled.join("・") + "\n内容を確認し、違っていたら直してください（黄色い欄が自動で入力した欄です）。");
+      } else {
+        setOcrStatus("読み取れませんでした。手入力してください。");
+      }
+    }).catch(function () {
+      if (myRun !== ocrRunId) return;
+      ocrBarWrap.classList.add("hidden");
+      setOcrStatus("読み取れませんでした。手入力してください。");
+    }).then(function () {
+      if (myRun === ocrRunId) ocrBtn.disabled = false;
+    });
+  }
+  ocrBtn.addEventListener("click", runCardOcr);
+  /* 自動入力した欄は、手で直し始めたらハイライトを消す */
+  ["c_name", "c_title", "c_dept", "c_phone", "c_email"].forEach(function (id) {
+    var el = document.getElementById(id);
+    if (el) el.addEventListener("input", function () { el.classList.remove("ocr-filled"); });
   });
 
   document.getElementById("cancel").addEventListener("click", function () { go("place", placeId); });
@@ -815,6 +872,157 @@ function renderCardForm(placeId, cardId) {
         .catch(function (e) { alert("削除できませんでした：" + (e && e.message ? e.message : e)); });
     });
   }
+}
+
+/* ============ 名刺OCR（Tesseract.js をCDNから遅延読み込み） ============ */
+var tesseractPromise = null;
+function loadTesseract() {
+  if (window.Tesseract) return Promise.resolve(window.Tesseract);
+  if (tesseractPromise) return tesseractPromise;
+  tesseractPromise = new Promise(function (resolve, reject) {
+    var s = document.createElement("script");
+    s.src = "https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js";
+    s.onload = function () {
+      if (window.Tesseract) resolve(window.Tesseract);
+      else reject(new Error("OCRライブラリを読み込めませんでした"));
+    };
+    s.onerror = function () { reject(new Error("OCRライブラリを読み込めませんでした")); };
+    document.head.appendChild(s);
+  });
+  return tesseractPromise;
+}
+function recognizeCardText(dataUrl, onProgress) {
+  return loadTesseract().then(function (T) {
+    return T.recognize(dataUrl, "jpn+eng", {
+      logger: function (m) {
+        if (m && m.status === "recognizing text" && onProgress) onProgress(m.progress || 0);
+      }
+    });
+  }).then(function (result) {
+    return result && result.data ? (result.data.text || "") : "";
+  });
+}
+
+/* ---- 名刺テキストの解析（純粋関数：行単位のヒューリスティクスで候補を推定） ---- */
+var CARD_TITLE_WORDS = ["相談支援専門員", "精神保健福祉士", "社会福祉士", "介護支援専門員",
+  "代表取締役", "生活相談員", "看護師長", "センター長", "事務長", "施設長", "管理者", "理事長",
+  "取締役", "副院長", "院長", "所長", "園長", "店長", "部長", "次長", "課長", "係長", "主査",
+  "主任", "主事", "補佐", "室長", "弁護士", "司法書士", "行政書士", "相談員", "医師", "歯科医師",
+  "薬剤師", "看護師", "代表", "社長", "会長", "リーダー", "チーフ", "MSW",
+  "Manager", "Director", "President", "CEO"];
+var CARD_ORG_RE = /(株式会社|有限会社|合同会社|合資会社|一般社団法人|公益社団法人|社会福祉法人|医療法人|学校法人|宗教法人|財団法人|特定非営利活動法人|協同組合|市役所|区役所|町役場|村役場|県庁|役場|病院|クリニック|医院|大学|学院|銀行|信用金庫|協会|事務所|保健所|福祉事務所|センター|Corporation|Inc\.|Ltd\.|LLC|Company)/;
+var CARD_DEPT_RE = /(部|課|室|係|科|部門|グループ|チーム|局|支所|Department|Division|Section|Team)/;
+
+function findCardTitle(line) {
+  var found = "";
+  CARD_TITLE_WORDS.forEach(function (w) {
+    if (line.indexOf(w) >= 0 && w.length > found.length) found = w;
+  });
+  return found;
+}
+function cardIsDeptText(s) {
+  if (!s || s.length > 30) return false;
+  if (!CARD_DEPT_RE.test(s)) return false;
+  if (/\d/.test(s)) return false;
+  return true;
+}
+function cardIsNameText(s, fromTitleLine) {
+  if (!s) return false;
+  if (/^([一-龯]{1,4}) ([一-龯ぁ-んァ-ヶー]{1,4})$/.test(s)) return true;
+  if (/^[A-Z][a-z]+ [A-Z][a-z]+$/.test(s)) return true;
+  var t = s.replace(/ /g, "");
+  if (!/^[一-龯ぁ-んァ-ヶー・]+$/.test(t)) return false;
+  if (!/[一-龯]/.test(t)) return false;
+  if (CARD_ORG_RE.test(s) || CARD_DEPT_RE.test(s)) return false;
+  var max = fromTitleLine ? 6 : 5;
+  return t.length >= 3 && t.length <= max;
+}
+function parseBusinessCard(rawText) {
+  var result = { name: "", org: "", dept: "", title: "", phone: "", email: "" };
+  if (!rawText) return result;
+  var text = String(rawText).replace(/[Ａ-Ｚａ-ｚ０-９]/g, function (ch) {
+    return String.fromCharCode(ch.charCodeAt(0) - 0xFEE0);
+  }).replace(/＠/g, "@").replace(/．/g, ".");
+  var emailMatch = text.match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
+  if (emailMatch) result.email = emailMatch[0];
+  var telMatch = text.match(/(?:TEL|電話|携帯|直通)[:：]?\s*(0\d{1,4}[- ]?\d{1,4}[- ]?\d{4})/i);
+  if (telMatch) result.phone = telMatch[1].replace(/\s+/g, "-");
+  var lines = text.split(/\r?\n/).map(function (l) {
+    return l.replace(/　/g, " ").replace(/\s+/g, " ").trim();
+  }).filter(function (l) { return !!l; });
+
+  function addDept(s) {
+    if (!s) return;
+    if (!result.dept) { result.dept = s; return; }
+    if (result.dept.indexOf(s) < 0 && (result.dept + " " + s).length <= 30) result.dept += " " + s;
+  }
+  function applyFragment(rest) {
+    if (!rest) return;
+    if (cardIsNameText(rest, true) && !cardIsDeptText(rest)) {
+      if (!result.name) result.name = rest;
+      return;
+    }
+    if (cardIsDeptText(rest)) {
+      var hasNameToken = rest.split(" ").some(function (tok) { return cardIsNameText(tok, true); });
+      if (!hasNameToken) { addDept(rest); return; }
+    }
+    rest.split(" ").forEach(function (tok) {
+      if (!tok) return;
+      if (cardIsDeptText(tok)) addDept(tok);
+      else if (cardIsNameText(tok, true) && !result.name) result.name = tok;
+    });
+  }
+
+  lines.forEach(function (line) {
+    if (result.email && line.indexOf(result.email) >= 0) return;
+    if (/https?:\/\/|www\./i.test(line)) return;
+    if (/〒/.test(line) || /^\d{3}-\d{4}$/.test(line)) return;
+    if (/TEL|FAX|電話|携帯|直通/i.test(line) || /0\d{1,4}[- ]\d{1,4}[- ]\d{4}/.test(line)) {
+      if (!result.phone && !/FAX/i.test(line)) {
+        var m = line.match(/0\d{1,4}[- ]?\d{1,4}[- ]?\d{4}/);
+        if (m) result.phone = m[0].replace(/ /g, "-");
+      }
+      return;
+    }
+    if (/\d/.test(line) && /(丁目|番地|都|府|県|市|区|町|村)/.test(line) && !CARD_ORG_RE.test(line)) return;
+    if (!result.org && CARD_ORG_RE.test(line)) { result.org = line; return; }
+    var tw = findCardTitle(line);
+    if (tw) {
+      if (!result.title) result.title = tw;
+      applyFragment(line.split(tw).join(" ").replace(/\s+/g, " ").trim());
+      return;
+    }
+    if (cardIsDeptText(line)) { addDept(line); return; }
+    if (!result.name && cardIsNameText(line, false)) { result.name = line; return; }
+  });
+  return result;
+}
+
+/* 解析結果を名刺フォームへ自動入力する（入力済みの欄は上書きしない） */
+function applyOcrToCardForm(parsed) {
+  var filled = [];
+  var map = [
+    ["c_name", parsed.name, "氏名"],
+    ["c_title", parsed.title, "役職"],
+    ["c_phone", parsed.phone, "電話"],
+    ["c_email", parsed.email, "メール"]
+  ];
+  map.forEach(function (m) {
+    var el = document.getElementById(m[0]);
+    if (el && m[1] && !el.value.trim()) {
+      el.value = m[1];
+      el.classList.add("ocr-filled");
+      filled.push(m[2]);
+    }
+  });
+  var deptEl = document.getElementById("c_dept");
+  var deptVal = [parsed.org, parsed.dept].filter(function (x) { return !!x; }).join(" ");
+  if (deptEl && deptVal && !deptEl.value.trim()) {
+    deptEl.value = deptVal;
+    deptEl.classList.add("ocr-filled");
+    filled.push("部署・所属");
+  }
+  return filled;
 }
 
 /* 写真を長辺1280px以下に縮小してJPEGのdata URLにする（Firestore保存用） */
