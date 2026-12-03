@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>広報活動記録</title>
+<title>広報活動記録（Web共有版）</title>
 <style>
   :root{
     --bg:#f6f5f2; --card:#ffffff; --ink:#2b2b28; --sub:#6f6d66;
@@ -17,6 +17,8 @@
   header{background:var(--accent); color:#fff; padding:14px 16px; position:sticky; top:0; z-index:10;}
   header h1{margin:0; font-size:19px; font-weight:700;}
   header p{margin:2px 0 0; font-size:12px; opacity:.85;}
+  header .authrow{display:flex; gap:8px; align-items:center; margin-top:8px; font-size:13px;}
+  header .authrow button{background:transparent; color:#fff; border:1px solid rgba(255,255,255,.6); padding:5px 12px; font-size:13px;}
   main{max-width:760px; margin:0 auto; padding:14px 12px 90px;}
   .card{background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px; margin-bottom:12px;}
   .row{display:flex; gap:8px; align-items:center; flex-wrap:wrap;}
@@ -39,14 +41,14 @@
   .place-card{cursor:pointer;}
   .place-card h3{margin:0 0 4px; font-size:17px;}
   .feel{font-weight:700;}
-  .feel.f4{color:#1d7a3a;} .feel.f3{color:#2f6f5e;} .feel.f2{color:#9a7b1c;} .feel.f1{color:var(--danger);}
+  .feel.f3{color:#1d7a3a;} .feel.f2{color:#9a7b1c;} .feel.f1{color:#2f6f5e;}
   input,select,textarea{font:inherit; width:100%; padding:10px; border:1px solid var(--line);
     border-radius:9px; background:#fff; color:var(--ink);}
   textarea{min-height:76px; resize:vertical;}
   label{display:block; font-size:13px; font-weight:700; margin:14px 0 5px;}
   label:first-child{margin-top:0;}
   .feel-pick{display:flex; gap:8px; flex-wrap:wrap;}
-  .feel-pick button{flex:1; min-width:120px;}
+  .feel-pick button{flex:1; min-width:100px;}
   .feel-pick button.on{border-color:var(--ink); background:var(--ink); color:#fff; font-weight:700;}
   .timeline{border-left:3px solid var(--line); margin:6px 0 0 6px; padding-left:16px;}
   .visit{position:relative; padding:10px 0 14px;}
@@ -63,137 +65,115 @@
   audio{width:100%; margin-top:6px;}
   .thumb{max-width:200px; border-radius:9px; margin-top:8px; display:block;}
   .empty{color:var(--sub); text-align:center; padding:26px 10px; font-size:14px;}
+  .login-wrap{max-width:420px; margin:40px auto 0; text-align:center;}
   a{color:var(--accent);}
 </style>
 </head>
 <body>
 <header>
   <h1>広報活動記録</h1>
-  <p>訪問先・名刺・先方の感触を残すための記録です</p>
+  <p>訪問先・名刺・先方の感触を残すための記録です（ログインした全員で共有）</p>
+  <div class="authrow hidden" id="authBar">
+    <span class="grow" id="authUser"></span>
+    <button id="logoutBtn" type="button">ログアウト</button>
+  </div>
 </header>
 <main id="app"></main>
 <button class="fab hidden" id="fabAdd">＋ 訪問先を追加</button>
 <input type="file" id="importFile" accept="application/json" class="hidden">
 
-<script>
-"use strict";
-/* ============ データ層（localStorage） ============ */
-var LS_KEY = "outreachVisitLog.v1";
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js";
+import { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged }
+  from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
+import { getFirestore, collection, doc, addDoc, setDoc, updateDoc, deleteDoc,
+  onSnapshot, writeBatch, query, orderBy }
+  from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+
+/* ============ Firebase 設定（公開前提の設定値） ============ */
+const firebaseConfig = {
+  apiKey: "AIzaSyBXNm-BuHpmO1DJnWf3KtcXRKvjRU2FUr8",
+  authDomain: "outreach-visit-log.firebaseapp.com",
+  projectId: "outreach-visit-log",
+  storageBucket: "outreach-visit-log.firebasestorage.app",
+  messagingSenderId: "264674601176",
+  appId: "1:264674601176:web:b9591eeb437136d637cfad"
+};
+
+/* ============ 定数・純粋ヘルパー ============ */
 var CATEGORIES = ["司法", "行政", "医療"];
 var FEELS = [
-  { v: 4, label: "手応えあり" },
-  { v: 3, label: "関心あり" },
-  { v: 2, label: "様子見" },
-  { v: 1, label: "厳しい" }
+  { v: 3, label: "手応えあり" },
+  { v: 2, label: "ふつう" },
+  { v: 1, label: "様子見" }
 ];
+var COLLECTIONS = ["destinations", "cards", "visits"];
 
 function uid() {
   return "id" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 }
-function emptyDB() { return { places: [], visits: [], contacts: [] }; }
+function trimStr(x) { return typeof x === "string" ? x.trim() : ""; }
+function validCategory(cat) { return CATEGORIES.indexOf(cat) >= 0 ? cat : "行政"; }
+function validFeel(x) {
+  var f = parseInt(x, 10);
+  return (f >= 1 && f <= 3) ? f : 2;
+}
 
-function loadDB() {
-  try {
-    var raw = localStorage.getItem(LS_KEY);
-    if (!raw) return emptyDB();
-    var db = JSON.parse(raw);
-    if (!db || !Array.isArray(db.places) || !Array.isArray(db.visits) || !Array.isArray(db.contacts)) return emptyDB();
-    return db;
-  } catch (e) { return emptyDB(); }
-}
-function saveDB(db) { localStorage.setItem(LS_KEY, JSON.stringify(db)); }
-
-function addPlace(db, data) {
-  var p = {
-    id: uid(),
-    category: CATEGORIES.indexOf(data.category) >= 0 ? data.category : "行政",
-    name: (data.name || "").trim(),
-    address: (data.address || "").trim(),
-    phone: (data.phone || "").trim(),
-    note: (data.note || "").trim(),
-    createdAt: new Date().toISOString()
+/* Firestoreへ書くドキュメントの組み立て（作成用：createdAt付き） */
+function buildDestination(data, nowIso) {
+  return {
+    category: validCategory(data.category),
+    name: trimStr(data.name),
+    phone: trimStr(data.phone),
+    note: trimStr(data.note),
+    createdAt: nowIso
   };
-  db.places.push(p);
-  return p;
 }
-function updatePlace(db, id, data) {
-  var p = db.places.find(function (x) { return x.id === id; });
-  if (!p) return null;
-  if (CATEGORIES.indexOf(data.category) >= 0) p.category = data.category;
-  ["name", "address", "phone", "note"].forEach(function (k) {
-    if (typeof data[k] === "string") p[k] = data[k].trim();
-  });
-  return p;
+function buildDestinationPatch(data) {
+  var d = buildDestination(data, "");
+  delete d.createdAt;
+  return d;
 }
-function deletePlace(db, id) {
-  db.places = db.places.filter(function (x) { return x.id !== id; });
-  db.visits = db.visits.filter(function (x) { return x.placeId !== id; });
-  db.contacts = db.contacts.filter(function (x) { return x.placeId !== id; });
-}
-function addContact(db, placeId, data) {
-  var c = {
-    id: uid(), placeId: placeId,
-    name: (data.name || "").trim(),
-    title: (data.title || "").trim(),
-    dept: (data.dept || "").trim(),
-    phone: (data.phone || "").trim(),
-    email: (data.email || "").trim(),
-    note: (data.note || "").trim(),
-    createdAt: new Date().toISOString()
+function buildCard(destinationId, data, nowIso) {
+  return {
+    destinationId: destinationId,
+    name: trimStr(data.name),
+    title: trimStr(data.title),
+    dept: trimStr(data.dept),
+    phone: trimStr(data.phone),
+    email: trimStr(data.email),
+    note: trimStr(data.note),
+    photo: typeof data.photo === "string" ? data.photo : "",
+    createdAt: nowIso
   };
-  db.contacts.push(c);
-  return c;
 }
-function updateContact(db, id, data) {
-  var c = db.contacts.find(function (x) { return x.id === id; });
-  if (!c) return null;
-  ["name", "title", "dept", "phone", "email", "note"].forEach(function (k) {
-    if (typeof data[k] === "string") c[k] = data[k].trim();
-  });
-  return c;
+function buildCardPatch(data) {
+  var d = buildCard("", data, "");
+  delete d.createdAt;
+  delete d.destinationId;
+  return d;
 }
-function deleteContact(db, id) {
-  db.contacts = db.contacts.filter(function (x) { return x.id !== id; });
-}
-function addVisit(db, placeId, data) {
-  var feel = parseInt(data.feel, 10);
-  var v = {
-    id: uid(), placeId: placeId,
+function buildVisit(destinationId, data, nowIso) {
+  return {
+    destinationId: destinationId,
     date: data.date || "",
-    metPerson: (data.metPerson || "").trim(),
-    visitor: (data.visitor || "").trim(),
-    purpose: (data.purpose || "").trim(),
-    feel: (feel >= 1 && feel <= 4) ? feel : 2,
-    feelNote: (data.feelNote || "").trim(),
-    points: (data.points || "").trim(),
-    nextAction: (data.nextAction || "").trim(),
-    nextDate: data.nextDate || "",
-    createdAt: new Date().toISOString()
+    metPerson: trimStr(data.metPerson),
+    visitor: trimStr(data.visitor),
+    purpose: trimStr(data.purpose),
+    feel: validFeel(data.feel),
+    feelNote: trimStr(data.feelNote),
+    points: trimStr(data.points),
+    nextAction: trimStr(data.nextAction),
+    nextDate: typeof data.nextDate === "string" ? data.nextDate : "",
+    createdAt: nowIso
   };
-  db.visits.push(v);
-  return v;
 }
-function updateVisit(db, id, data) {
-  var v = db.visits.find(function (x) { return x.id === id; });
-  if (!v) return null;
-  if (data.date) v.date = data.date;
-  if (typeof data.nextDate === "string") v.nextDate = data.nextDate;
-  var feel = parseInt(data.feel, 10);
-  if (feel >= 1 && feel <= 4) v.feel = feel;
-  ["metPerson", "visitor", "purpose", "feelNote", "points", "nextAction"].forEach(function (k) {
-    if (typeof data[k] === "string") v[k] = data[k].trim();
-  });
-  return v;
-}
-function deleteVisit(db, id) {
-  db.visits = db.visits.filter(function (x) { return x.id !== id; });
-}
-function visitsOf(db, placeId) {
-  return db.visits.filter(function (x) { return x.placeId === placeId; })
-    .slice().sort(function (a, b) { return (b.date || "").localeCompare(a.date || ""); });
-}
-function contactsOf(db, placeId) {
-  return db.contacts.filter(function (x) { return x.placeId === placeId; });
+function buildVisitPatch(data) {
+  var d = buildVisit("", data, "");
+  delete d.createdAt;
+  delete d.destinationId;
+  if (!data.date) delete d.date;
+  return d;
 }
 function feelLabel(v) {
   var f = FEELS.find(function (x) { return x.v === v; });
@@ -202,120 +182,35 @@ function feelLabel(v) {
 function catClass(cat) {
   return cat === "司法" ? "judicial" : (cat === "医療" ? "medical" : "admin");
 }
-
-/* ============ メディア層（IndexedDB：録音・名刺写真） ============
-   音声と写真は容量が大きいので localStorage ではなく IndexedDB に保存する。
-   録音は訪問記録ID、写真は名刺IDに紐づける。 */
-var IDB_NAME = "outreachVisitLogMedia.v1";
-var _idbPromise = null;
-function idbOpen() {
-  if (_idbPromise) return _idbPromise;
-  _idbPromise = new Promise(function (resolve, reject) {
-    if (typeof indexedDB === "undefined") { reject(new Error("IndexedDB未対応")); return; }
-    var req = indexedDB.open(IDB_NAME, 1);
-    req.onupgradeneeded = function () {
-      var d = req.result;
-      if (!d.objectStoreNames.contains("audio")) {
-        d.createObjectStore("audio", { keyPath: "id" }).createIndex("visitId", "visitId", { unique: false });
-      }
-      if (!d.objectStoreNames.contains("photos")) {
-        d.createObjectStore("photos", { keyPath: "id" }).createIndex("contactId", "contactId", { unique: false });
-      }
-    };
-    req.onsuccess = function () { resolve(req.result); };
-    req.onerror = function () { reject(req.error); };
-  });
-  return _idbPromise;
+function visitsOf(state, destinationId) {
+  return state.visits.filter(function (x) { return x.destinationId === destinationId; })
+    .slice().sort(function (a, b) { return (b.date || "").localeCompare(a.date || ""); });
 }
-function _idbReq(req) {
-  return new Promise(function (resolve, reject) {
-    req.onsuccess = function () { resolve(req.result); };
-    req.onerror = function () { reject(req.error); };
-  });
+function cardsOf(state, destinationId) {
+  return state.cards.filter(function (x) { return x.destinationId === destinationId; });
 }
-function _idbTxDone(storeName, mode, fn) {
-  return idbOpen().then(function (d) {
-    return new Promise(function (resolve, reject) {
-      var tx = d.transaction(storeName, mode);
-      try { fn(tx.objectStore(storeName)); } catch (e) { reject(e); return; }
-      tx.oncomplete = function () { resolve(); };
-      tx.onerror = function () { reject(tx.error); };
-      tx.onabort = function () { reject(tx.error || new Error("中断されました")); };
+/* インポートJSONの検証・正規化（現行形式／旧ファイル版形式の両対応） */
+function normalizeImport(data) {
+  if (!data || typeof data !== "object") return null;
+  var dests = data.destinations, cards = data.cards, visits = data.visits;
+  if (!Array.isArray(dests) && Array.isArray(data.places)) {
+    /* 旧ファイル版：places/contacts を destinations/cards に読み替える */
+    dests = data.places.map(function (p) {
+      return { id: p.id, category: p.category, name: p.name, phone: p.phone, note: p.note, createdAt: p.createdAt };
     });
-  });
-}
-function idbPut(storeName, record) {
-  return _idbTxDone(storeName, "readwrite", function (s) { s.put(record); });
-}
-function idbGet(storeName, id) {
-  return idbOpen().then(function (d) {
-    return _idbReq(d.transaction(storeName, "readonly").objectStore(storeName).get(id));
-  }).catch(function () { return undefined; });
-}
-function idbGetAllByIndex(storeName, indexName, key) {
-  return idbOpen().then(function (d) {
-    return _idbReq(d.transaction(storeName, "readonly").objectStore(storeName).index(indexName).getAll(key));
-  }).catch(function () { return []; });
-}
-function idbDelete(storeName, id) {
-  return _idbTxDone(storeName, "readwrite", function (s) { s.delete(id); }).catch(function () {});
-}
-function idbDeleteByIndex(storeName, indexName, key) {
-  return idbOpen().then(function (d) {
-    return new Promise(function (resolve) {
-      var tx = d.transaction(storeName, "readwrite");
-      var req = tx.objectStore(storeName).index(indexName).openCursor(IDBKeyRange.only(key));
-      req.onsuccess = function () {
-        var cur = req.result;
-        if (cur) { cur.delete(); cur.continue(); }
-      };
-      tx.oncomplete = function () { resolve(); };
-      tx.onerror = function () { resolve(); };
+    cards = (data.contacts || []).map(function (c) {
+      return { id: c.id, destinationId: c.placeId, name: c.name, title: c.title, dept: c.dept,
+        phone: c.phone, email: c.email, note: c.note, photo: "", createdAt: c.createdAt };
     });
-  }).catch(function () {});
+    visits = (data.visits || []).map(function (v) {
+      return { id: v.id, destinationId: v.placeId, date: v.date, metPerson: v.metPerson, visitor: v.visitor,
+        purpose: v.purpose, feel: v.feel >= 4 ? 3 : v.feel, feelNote: v.feelNote, points: v.points,
+        nextAction: v.nextAction, nextDate: v.nextDate, createdAt: v.createdAt };
+    });
+  }
+  if (!Array.isArray(dests) || !Array.isArray(cards) || !Array.isArray(visits)) return null;
+  return { destinations: dests, cards: cards, visits: visits };
 }
-function idbClear(storeName) {
-  return _idbTxDone(storeName, "readwrite", function (s) { s.clear(); }).catch(function () {});
-}
-
-/* ---- 録音（訪問記録に紐づけ） ---- */
-function saveAudioRecord(visitId, blob, durationSec, transcript) {
-  var rec = {
-    id: uid(), visitId: visitId, blob: blob, type: blob.type || "",
-    duration: Math.round(durationSec || 0), transcript: transcript || "",
-    createdAt: new Date().toISOString()
-  };
-  return idbPut("audio", rec).then(function () { return rec; });
-}
-function listAudio(visitId) {
-  return idbGetAllByIndex("audio", "visitId", visitId).then(function (rows) {
-    return rows.slice().sort(function (a, b) { return (a.createdAt || "").localeCompare(b.createdAt || ""); });
-  });
-}
-function deleteAudio(id) { return idbDelete("audio", id); }
-function deleteAudioForVisit(visitId) { return idbDeleteByIndex("audio", "visitId", visitId); }
-
-/* ---- 名刺写真（名刺に紐づけ、1件につき1枚） ---- */
-function savePhoto(contactId, blob) {
-  var rec = { id: contactId, contactId: contactId, blob: blob, type: blob.type || "", createdAt: new Date().toISOString() };
-  return idbPut("photos", rec).then(function () { return rec; });
-}
-function getPhoto(contactId) { return idbGet("photos", contactId); }
-function deletePhoto(contactId) { return idbDelete("photos", contactId); }
-
-/* ---- 連動削除（localStorage側の削除に合わせてメディアも消す） ---- */
-function deleteMediaForVisit(visitId) { return deleteAudioForVisit(visitId); }
-function deleteMediaForPlace(db, placeId) {
-  var jobs = [];
-  db.visits.filter(function (v) { return v.placeId === placeId; })
-    .forEach(function (v) { jobs.push(deleteAudioForVisit(v.id)); });
-  db.contacts.filter(function (c) { return c.placeId === placeId; })
-    .forEach(function (c) { jobs.push(deletePhoto(c.id)); });
-  return Promise.all(jobs);
-}
-function clearAllMedia() { return Promise.all([idbClear("audio"), idbClear("photos")]); }
-
-/* ---- 表示・文字起こしの補助 ---- */
 function fmtDur(sec) {
   sec = Math.max(0, Math.round(sec || 0));
   var m = Math.floor(sec / 60), s = sec % 60;
@@ -344,22 +239,241 @@ function createTranscriptCollector() {
     finalText: function () { return finals.trim(); }
   };
 }
-</script>
-<script>
-"use strict";
+
+/* ============ メディア層（IndexedDB：録音音声のみ端末内保存） ============
+   録音音声は共有せず、この端末の IndexedDB に保存する。
+   文字起こしテキストは訪問記録の「会話の要点」に反映して共有できる。 */
+var IDB_NAME = "outreachVisitLogWebMedia.v1";
+var _idbPromise = null;
+function idbOpen() {
+  if (_idbPromise) return _idbPromise;
+  _idbPromise = new Promise(function (resolve, reject) {
+    if (typeof indexedDB === "undefined") { reject(new Error("IndexedDB未対応")); return; }
+    var req = indexedDB.open(IDB_NAME, 1);
+    req.onupgradeneeded = function () {
+      var d = req.result;
+      if (!d.objectStoreNames.contains("audio")) {
+        d.createObjectStore("audio", { keyPath: "id" }).createIndex("visitId", "visitId", { unique: false });
+      }
+    };
+    req.onsuccess = function () { resolve(req.result); };
+    req.onerror = function () { reject(req.error); };
+  });
+  return _idbPromise;
+}
+function _idbReq(req) {
+  return new Promise(function (resolve, reject) {
+    req.onsuccess = function () { resolve(req.result); };
+    req.onerror = function () { reject(req.error); };
+  });
+}
+function _idbTxDone(storeName, mode, fn) {
+  return idbOpen().then(function (d) {
+    return new Promise(function (resolve, reject) {
+      var tx = d.transaction(storeName, mode);
+      try { fn(tx.objectStore(storeName)); } catch (e) { reject(e); return; }
+      tx.oncomplete = function () { resolve(); };
+      tx.onerror = function () { reject(tx.error); };
+      tx.onabort = function () { reject(tx.error || new Error("中断されました")); };
+    });
+  });
+}
+function idbPut(storeName, record) {
+  return _idbTxDone(storeName, "readwrite", function (s) { s.put(record); });
+}
+function idbDelete(storeName, id) {
+  return _idbTxDone(storeName, "readwrite", function (s) { s.delete(id); }).catch(function () {});
+}
+function idbGetAllByIndex(storeName, indexName, key) {
+  return idbOpen().then(function (d) {
+    return _idbReq(d.transaction(storeName, "readonly").objectStore(storeName).index(indexName).getAll(key));
+  }).catch(function () { return []; });
+}
+function idbDeleteByIndex(storeName, indexName, key) {
+  return idbOpen().then(function (d) {
+    return new Promise(function (resolve) {
+      var tx = d.transaction(storeName, "readwrite");
+      var req = tx.objectStore(storeName).index(indexName).openCursor(IDBKeyRange.only(key));
+      req.onsuccess = function () {
+        var cur = req.result;
+        if (cur) { cur.delete(); cur.continue(); }
+      };
+      tx.oncomplete = function () { resolve(); };
+      tx.onerror = function () { resolve(); };
+    });
+  }).catch(function () {});
+}
+function idbClear(storeName) {
+  return _idbTxDone(storeName, "readwrite", function (s) { s.clear(); }).catch(function () {});
+}
+function saveAudioRecord(visitId, blob, durationSec, transcript) {
+  var rec = {
+    id: uid(), visitId: visitId, blob: blob, type: blob.type || "",
+    duration: Math.round(durationSec || 0), transcript: transcript || "",
+    createdAt: new Date().toISOString()
+  };
+  return idbPut("audio", rec).then(function () { return rec; });
+}
+function listAudio(visitId) {
+  return idbGetAllByIndex("audio", "visitId", visitId).then(function (rows) {
+    return rows.slice().sort(function (a, b) { return (a.createdAt || "").localeCompare(b.createdAt || ""); });
+  });
+}
+function deleteAudio(id) { return idbDelete("audio", id); }
+function deleteAudioForVisit(visitId) { return idbDeleteByIndex("audio", "visitId", visitId); }
+function clearAllAudio() { return idbClear("audio"); }
+
+/* ============ Firebase データ層（認証＋Firestore共有） ============ */
+var fbApp = initializeApp(firebaseConfig);
+var auth = getAuth(fbApp);
+var fs = getFirestore(fbApp);
+var currentUser = null;
+var state = { destinations: [], cards: [], visits: [] };
+var unsubscribers = [];
+
+function colRef(name) { return collection(fs, name); }
+function docRef(name, id) { return doc(fs, name, id); }
+function nowIso() { return new Date().toISOString(); }
+
+function startListeners() {
+  stopListeners();
+  COLLECTIONS.forEach(function (name) {
+    var q = query(colRef(name), orderBy("createdAt", "asc"));
+    var un = onSnapshot(q, function (snap) {
+      state[name] = snap.docs.map(function (d) {
+        var obj = d.data();
+        obj.id = d.id;
+        return obj;
+      });
+      onStateChanged();
+    }, function (err) {
+      console.error("onSnapshot error", name, err);
+    });
+    unsubscribers.push(un);
+  });
+}
+function stopListeners() {
+  unsubscribers.forEach(function (un) { try { un(); } catch (e) {} });
+  unsubscribers = [];
+}
+
+/* ---- CRUD（すべてFirestoreへ書く） ---- */
+function createDestination(data) {
+  return addDoc(colRef("destinations"), buildDestination(data, nowIso()))
+    .then(function (ref) { return ref.id; });
+}
+function updateDestination(id, data) {
+  return updateDoc(docRef("destinations", id), buildDestinationPatch(data));
+}
+function createCard(destinationId, data) {
+  return addDoc(colRef("cards"), buildCard(destinationId, data, nowIso()))
+    .then(function (ref) { return ref.id; });
+}
+function updateCard(id, data) {
+  return updateDoc(docRef("cards", id), buildCardPatch(data));
+}
+function deleteCard(id) {
+  return deleteDoc(docRef("cards", id));
+}
+function createVisit(destinationId, data) {
+  return addDoc(colRef("visits"), buildVisit(destinationId, data, nowIso()))
+    .then(function (ref) { return ref.id; });
+}
+function updateVisit(id, data) {
+  return updateDoc(docRef("visits", id), buildVisitPatch(data));
+}
+function deleteVisitRemote(id) {
+  return deleteAudioForVisit(id).then(function () {
+    return deleteDoc(docRef("visits", id));
+  });
+}
+function deleteDestinationCascade(id) {
+  var childVisits = state.visits.filter(function (v) { return v.destinationId === id; });
+  var childCards = state.cards.filter(function (c) { return c.destinationId === id; });
+  var jobs = childVisits.map(function (v) { return deleteAudioForVisit(v.id); });
+  var batch = writeBatch(fs);
+  childVisits.forEach(function (v) { batch.delete(docRef("visits", v.id)); });
+  childCards.forEach(function (c) { batch.delete(docRef("cards", c.id)); });
+  batch.delete(docRef("destinations", id));
+  jobs.push(batch.commit());
+  return Promise.all(jobs);
+}
+/* 全件削除／インポート置き換え（500件ずつバッチ処理） */
+function deleteAllDocs() {
+  var ops = [];
+  COLLECTIONS.forEach(function (name) {
+    state[name].forEach(function (item) { ops.push({ name: name, id: item.id }); });
+  });
+  var chain = Promise.resolve();
+  for (var i = 0; i < ops.length; i += 400) {
+    (function (chunk) {
+      chain = chain.then(function () {
+        var batch = writeBatch(fs);
+        chunk.forEach(function (op) { batch.delete(docRef(op.name, op.id)); });
+        return batch.commit();
+      });
+    })(ops.slice(i, i + 400));
+  }
+  return chain;
+}
+function replaceAllData(normalized) {
+  return deleteAllDocs().then(function () {
+    var jobs = [];
+    var chain = Promise.resolve();
+    var writes = [];
+    normalized.destinations.forEach(function (d) {
+      var body = buildDestination(d, d.createdAt || nowIso());
+      writes.push({ name: "destinations", id: d.id, body: body });
+    });
+    normalized.cards.forEach(function (c) {
+      var body = buildCard(c.destinationId, c, c.createdAt || nowIso());
+      writes.push({ name: "cards", id: c.id, body: body });
+    });
+    normalized.visits.forEach(function (v) {
+      var body = buildVisit(v.destinationId, v, v.createdAt || nowIso());
+      writes.push({ name: "visits", id: v.id, body: body });
+    });
+    for (var i = 0; i < writes.length; i += 400) {
+      (function (chunk) {
+        chain = chain.then(function () {
+          var batch = writeBatch(fs);
+          chunk.forEach(function (w) {
+            if (w.id) batch.set(docRef(w.name, w.id), w.body);
+            else batch.set(doc(collection(fs, w.name)), w.body);
+          });
+          return batch.commit();
+        });
+      })(writes.slice(i, i + 400));
+    }
+    jobs.push(chain);
+    return Promise.all(jobs);
+  });
+}
+function exportData() {
+  return {
+    app: "outreach-visit-log-web",
+    version: 1,
+    exportedAt: nowIso(),
+    destinations: state.destinations,
+    cards: state.cards,
+    visits: state.visits
+  };
+}
+
+
 /* ============ 画面層 ============ */
-var db = loadDB();
-var view = { name: "home", placeId: null };
+var view = { name: "login", placeId: null, cardId: null, visitId: null };
 var homeFilter = { cat: "すべて", q: "" };
 var app = document.getElementById("app");
 var fab = document.getElementById("fabAdd");
+var authBar = document.getElementById("authBar");
+var authUser = document.getElementById("authUser");
 var mediaUrls = [];
 var activeRecAbort = null;
 function releaseMediaUrls() {
   mediaUrls.forEach(function (u) { try { URL.revokeObjectURL(u); } catch (e) {} });
   mediaUrls = [];
 }
-
 function esc(s) {
   return String(s == null ? "" : s)
     .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
@@ -376,23 +490,47 @@ function fmtDate(s) {
   if (parts.length !== 3) return s;
   return Number(parts[0]) + "/" + Number(parts[1]) + "/" + Number(parts[2]);
 }
-function persist() { saveDB(db); }
 function go(name, placeId) {
-  view = { name: name, placeId: placeId || null };
+  view = { name: name, placeId: placeId || null, cardId: null, visitId: null };
   render();
   window.scrollTo(0, 0);
+}
+/* Firestoreの更新通知：フォーム編集中は入力を壊さないよう再描画しない */
+function onStateChanged() {
+  if (!currentUser) return;
+  if (view.name === "home" || view.name === "place" || view.name === "data") render();
 }
 
 function render() {
   if (typeof activeRecAbort === "function") { activeRecAbort(); }
   releaseMediaUrls();
-  fab.classList.toggle("hidden", view.name !== "home");
-  if (view.name === "home") renderHome();
+  var signedIn = !!currentUser;
+  authBar.classList.toggle("hidden", !signedIn);
+  if (signedIn) authUser.textContent = (currentUser.email || "") + " でログイン中";
+  fab.classList.toggle("hidden", !(signedIn && view.name === "home"));
+  if (!signedIn) { renderLogin(); return; }
+  if (view.name === "home" || view.name === "login") renderHome();
   else if (view.name === "placeForm") renderPlaceForm(view.placeId);
   else if (view.name === "place") renderPlace(view.placeId);
-  else if (view.name === "contactForm") renderContactForm(view.placeId, view.contactId);
+  else if (view.name === "cardForm") renderCardForm(view.placeId, view.cardId);
   else if (view.name === "visitForm") renderVisitForm(view.placeId, view.visitId);
   else if (view.name === "data") renderData();
+}
+
+function renderLogin() {
+  app.innerHTML = '<div class="login-wrap"><div class="card">'
+    + '<h3 style="margin-top:0;">ログインが必要です</h3>'
+    + '<p class="small">このアプリの記録は、Googleアカウントでログインした全員で共有されます。'
+    + 'ログインするまで記録は表示されません。</p>'
+    + '<button class="primary" id="loginBtn" style="width:100%;">Googleでログイン</button>'
+    + '<p class="muted" style="margin-top:12px;">録音音声はこの端末に保存されます。文字起こしは共有されます。</p>'
+    + "</div></div>";
+  document.getElementById("loginBtn").addEventListener("click", function () {
+    var provider = new GoogleAuthProvider();
+    signInWithPopup(auth, provider).catch(function (err) {
+      alert("ログインできませんでした：" + (err && err.message ? err.message : err));
+    });
+  });
 }
 
 function renderHome() {
@@ -401,19 +539,19 @@ function renderHome() {
   html += '<div class="chips">' + cats.map(function (c) {
     return '<button class="chip' + (homeFilter.cat === c ? " on" : "") + '" data-cat="' + esc(c) + '">' + esc(c) + "</button>";
   }).join("") + "</div>";
-  html += '<div class="card" style="padding:10px 14px;"><input id="q" type="search" placeholder="訪問先名・住所で探す" value="' + esc(homeFilter.q) + '"></div>';
-  html += '<div class="row" style="margin-bottom:10px;"><span class="muted grow">訪問先 ' + db.places.length + '件 ／ 訪問記録 ' + db.visits.length + '件</span>'
+  html += '<div class="card" style="padding:10px 14px;"><input id="q" type="search" placeholder="訪問先名・メモで探す" value="' + esc(homeFilter.q) + '"></div>';
+  html += '<div class="row" style="margin-bottom:10px;"><span class="muted grow">訪問先 ' + state.destinations.length + '件 ／ 訪問記録 ' + state.visits.length + '件</span>'
     + '<button class="ghost" id="toData">データ管理</button></div>';
 
-  var list = db.places.filter(function (p) {
+  var list = state.destinations.filter(function (p) {
     if (homeFilter.cat !== "すべて" && p.category !== homeFilter.cat) return false;
     if (homeFilter.q) {
       var q = homeFilter.q;
-      if ((p.name + " " + p.address + " " + p.note).indexOf(q) < 0) return false;
+      if ((p.name + " " + p.note).indexOf(q) < 0) return false;
     }
     return true;
   }).slice().sort(function (a, b) {
-    var av = visitsOf(db, a.id)[0], bv = visitsOf(db, b.id)[0];
+    var av = visitsOf(state, a.id)[0], bv = visitsOf(state, b.id)[0];
     return ((bv && bv.date) || "").localeCompare((av && av.date) || "");
   });
 
@@ -421,15 +559,14 @@ function renderHome() {
     html += '<div class="card empty">まだ訪問先がありません。<br>右下の「＋ 訪問先を追加」から登録してください。</div>';
   }
   list.forEach(function (p) {
-    var vs = visitsOf(db, p.id);
+    var vs = visitsOf(state, p.id);
     var last = vs[0];
-    var cs = contactsOf(db, p.id);
+    var cs = cardsOf(state, p.id);
     var next = vs.filter(function (v) { return v.nextDate; })
       .sort(function (a, b) { return a.nextDate.localeCompare(b.nextDate); })[0];
     html += '<div class="card place-card" data-place="' + p.id + '">'
       + '<div class="row"><span class="badge ' + catClass(p.category) + '">' + esc(p.category) + '</span>'
       + '<h3 class="grow">' + esc(p.name) + "</h3></div>"
-      + (p.address ? '<div class="muted">' + esc(p.address) + "</div>" : "")
       + (cs.length
         ? '<div class="small" style="margin-top:4px;">名刺：' + cs.map(function (c) {
             return esc((c.dept ? c.dept + " " : "") + c.name);
@@ -465,14 +602,13 @@ function renderHome() {
 }
 
 function renderPlaceForm(id) {
-  var p = id ? db.places.find(function (x) { return x.id === id; }) : null;
+  var p = id ? state.destinations.find(function (x) { return x.id === id; }) : null;
   var html = '<div class="card"><h3 style="margin-top:0;">' + (p ? "訪問先を編集" : "訪問先を追加") + "</h3>"
     + "<label>カテゴリ</label><select id=\"f_cat\">"
     + CATEGORIES.map(function (c) {
       return '<option value="' + c + '"' + (p && p.category === c ? " selected" : "") + ">" + c + "</option>";
     }).join("") + "</select>"
     + '<label>機関・施設名</label><input id="f_name" value="' + esc(p ? p.name : "") + '" placeholder="例：○○家庭裁判所、△△病院 地域連携室">'
-    + '<label>住所</label><input id="f_addr" value="' + esc(p ? p.address : "") + '">'
     + '<label>電話</label><input id="f_phone" value="' + esc(p ? p.phone : "") + '" inputmode="tel">'
     + '<label>メモ</label><textarea id="f_note" placeholder="窓口の様子、行き方など">' + esc(p ? p.note : "") + "</textarea>"
     + '<div class="row" style="margin-top:16px;"><button class="primary grow" id="save">保存する</button>'
@@ -488,36 +624,37 @@ function renderPlaceForm(id) {
     var data = {
       category: document.getElementById("f_cat").value,
       name: document.getElementById("f_name").value,
-      address: document.getElementById("f_addr").value,
       phone: document.getElementById("f_phone").value,
       note: document.getElementById("f_note").value
     };
     if (!data.name.trim()) { alert("機関・施設名を入れてください。"); return; }
-    if (p) { updatePlace(db, p.id, data); persist(); go("place", p.id); }
-    else { var np = addPlace(db, data); persist(); go("place", np.id); }
+    var btn = document.getElementById("save");
+    btn.disabled = true;
+    var job = p ? updateDestination(p.id, data).then(function () { return p.id; }) : createDestination(data);
+    job.then(function (destId) { go("place", destId); })
+      .catch(function (e) { btn.disabled = false; alert("保存できませんでした：" + (e && e.message ? e.message : e)); });
   });
   if (p) {
     document.getElementById("del").addEventListener("click", function () {
-      if (!confirm("「" + p.name + "」を削除しますか？\n名刺・訪問記録・録音・名刺写真もすべて消え、復元できません。")) return;
+      if (!confirm("「" + p.name + "」を削除しますか？\n名刺・訪問記録もすべて消え、共有先の全員から消えます。復元できません。")) return;
       if (!confirm("本当に削除します。よろしいですか？")) return;
-      deleteMediaForPlace(db, p.id);
-      deletePlace(db, p.id); persist(); go("home");
+      deleteDestinationCascade(p.id).then(function () { go("home"); })
+        .catch(function (e) { alert("削除できませんでした：" + (e && e.message ? e.message : e)); });
     });
   }
 }
 
 function renderPlace(id) {
-  var p = db.places.find(function (x) { return x.id === id; });
+  var p = state.destinations.find(function (x) { return x.id === id; });
   if (!p) { go("home"); return; }
-  var contacts = contactsOf(db, id);
-  var visits = visitsOf(db, id);
+  var contacts = cardsOf(state, id);
+  var visits = visitsOf(state, id);
   var html = '<button class="ghost" id="back">← 一覧へ戻る</button>';
   html += '<div class="card">'
     + '<div class="row"><span class="badge ' + catClass(p.category) + '">' + esc(p.category) + '</span>'
     + '<h3 class="grow" style="margin:0;">' + esc(p.name) + "</h3>"
     + '<button id="editPlace">編集</button></div>'
-    + (p.address ? '<div class="muted" style="margin-top:6px;">' + esc(p.address) + "</div>" : "")
-    + (p.phone ? '<div class="muted">電話：' + esc(p.phone) + "</div>" : "")
+    + (p.phone ? '<div class="muted" style="margin-top:6px;">電話：' + esc(p.phone) + "</div>" : "")
     + (p.note ? '<div class="small" style="margin-top:6px; white-space:pre-wrap;">' + esc(p.note) + "</div>" : "")
     + "</div>";
 
@@ -526,18 +663,19 @@ function renderPlace(id) {
   contacts.forEach(function (c) {
     html += '<div class="card"><div class="row"><strong class="grow">' + esc(c.name)
       + (c.title ? ' <span class="muted">' + esc(c.title) + "</span>" : "") + "</strong>"
-      + '<button class="ghost" data-edit-contact="' + c.id + '">編集</button></div>'
+      + '<button class="ghost" data-edit-card="' + c.id + '">編集</button></div>'
       + (c.dept ? '<div class="small">部署：' + esc(c.dept) + "</div>" : "")
       + (c.phone ? '<div class="small">電話：' + esc(c.phone) + "</div>" : "")
       + (c.email ? '<div class="small">メール：' + esc(c.email) + "</div>" : "")
       + (c.note ? '<div class="small" style="white-space:pre-wrap;">' + esc(c.note) + "</div>" : "")
-      + '<div data-photo-for="' + c.id + '"></div>'
+      + (c.photo ? '<img class="thumb" alt="名刺の写真" src="' + c.photo + '">' : "")
       + "</div>";
   });
-  html += '<button id="addContact" style="width:100%;">＋ 名刺を追加</button>';
+  html += '<button id="addCard" style="width:100%;">＋ 名刺を追加</button>';
 
   html += '<div class="section-title">訪問履歴</div>';
   html += '<button class="primary" id="addVisit" style="width:100%;">＋ 訪問を記録する</button>';
+  html += '<div class="warn" style="margin-top:10px;">録音音声はこの端末に保存されます。文字起こしは共有されます。</div>';
   if (!visits.length) {
     html += '<div class="card empty" style="margin-top:12px;">訪問記録はまだありません。</div>';
   } else {
@@ -563,41 +701,30 @@ function renderPlace(id) {
 
   document.getElementById("back").addEventListener("click", function () { go("home"); });
   document.getElementById("editPlace").addEventListener("click", function () { go("placeForm", id); });
-  document.getElementById("addContact").addEventListener("click", function () {
-    view = { name: "contactForm", placeId: id, contactId: null }; render();
+  document.getElementById("addCard").addEventListener("click", function () {
+    view = { name: "cardForm", placeId: id, cardId: null, visitId: null }; render();
   });
   document.getElementById("addVisit").addEventListener("click", function () {
-    view = { name: "visitForm", placeId: id, visitId: null }; render();
+    view = { name: "visitForm", placeId: id, cardId: null, visitId: null }; render();
   });
-  app.querySelectorAll("[data-edit-contact]").forEach(function (b) {
+  app.querySelectorAll("[data-edit-card]").forEach(function (b) {
     b.addEventListener("click", function () {
-      view = { name: "contactForm", placeId: id, contactId: b.getAttribute("data-edit-contact") }; render();
+      view = { name: "cardForm", placeId: id, cardId: b.getAttribute("data-edit-card"), visitId: null }; render();
     });
   });
   app.querySelectorAll("[data-edit-visit]").forEach(function (b) {
     b.addEventListener("click", function () {
-      view = { name: "visitForm", placeId: id, visitId: b.getAttribute("data-edit-visit") }; render();
+      view = { name: "visitForm", placeId: id, cardId: null, visitId: b.getAttribute("data-edit-visit") }; render();
     });
   });
   app.querySelectorAll("[data-del-visit]").forEach(function (b) {
     b.addEventListener("click", function () {
-      if (!confirm("この訪問記録を削除しますか？\n紐づいた録音も一緒に消えます。")) return;
-      var vid = b.getAttribute("data-del-visit");
-      deleteVisit(db, vid); persist();
-      deleteMediaForVisit(vid);
-      render();
+      if (!confirm("この訪問記録を削除しますか？\n共有先の全員から消えます。この端末の録音も一緒に消えます。")) return;
+      deleteVisitRemote(b.getAttribute("data-del-visit"))
+        .catch(function (e) { alert("削除できませんでした：" + (e && e.message ? e.message : e)); });
     });
   });
-  /* 名刺写真の読み込み（IndexedDB→サムネイル表示） */
-  app.querySelectorAll("[data-photo-for]").forEach(function (box) {
-    getPhoto(box.getAttribute("data-photo-for")).then(function (rec) {
-      if (!rec || !rec.blob) return;
-      var url = URL.createObjectURL(rec.blob);
-      mediaUrls.push(url);
-      box.innerHTML = '<img class="thumb" alt="名刺の写真" src="' + url + '">';
-    });
-  });
-  /* 録音の読み込み（IndexedDB→再生プレイヤー表示） */
+  /* 録音の読み込み（この端末のIndexedDB→再生プレイヤー表示） */
   app.querySelectorAll("[data-audio-for]").forEach(function (box) {
     var vid = box.getAttribute("data-audio-for");
     listAudio(vid).then(function (recs) {
@@ -605,7 +732,7 @@ function renderPlace(id) {
       box.innerHTML = recs.map(function (r) {
         var url = URL.createObjectURL(r.blob);
         mediaUrls.push(url);
-        return '<div style="margin-top:6px;"><div class="small"><strong>録音</strong> ' + esc(fmtDateTime(r.createdAt)) + '（' + fmtDur(r.duration) + '）</div>'
+        return '<div style="margin-top:6px;"><div class="small"><strong>録音（この端末）</strong> ' + esc(fmtDateTime(r.createdAt)) + '（' + fmtDur(r.duration) + '）</div>'
           + '<audio controls src="' + url + '"></audio>'
           + (r.transcript ? '<div class="transcript">文字起こし：' + esc(r.transcript) + "</div>" : "")
           + '<button class="ghost" data-del-audio="' + r.id + '" style="color:var(--danger);">録音を削除</button></div>';
@@ -620,8 +747,8 @@ function renderPlace(id) {
   });
 }
 
-function renderContactForm(placeId, contactId) {
-  var c = contactId ? db.contacts.find(function (x) { return x.id === contactId; }) : null;
+function renderCardForm(placeId, cardId) {
+  var c = cardId ? state.cards.find(function (x) { return x.id === cardId; }) : null;
   var html = '<div class="card"><h3 style="margin-top:0;">' + (c ? "名刺を編集" : "名刺を追加") + "</h3>"
     + '<label>氏名</label><input id="c_name" value="' + esc(c ? c.name : "") + '">'
     + '<label>役職</label><input id="c_title" value="' + esc(c ? c.title : "") + '" placeholder="例：課長、相談員、MSW">'
@@ -630,38 +757,26 @@ function renderContactForm(placeId, contactId) {
     + '<label>メール</label><input id="c_email" value="' + esc(c ? c.email : "") + '" inputmode="email">'
     + '<label>メモ</label><textarea id="c_note">' + esc(c ? c.note : "") + "</textarea>"
     + '<label>名刺の写真</label>'
-    + '<div class="warn">写真はこの端末内（IndexedDB）に保存され、JSONバックアップには含まれません。</div>'
+    + '<div class="warn">写真は長辺1280pxに縮小して、記録と一緒にクラウドへ保存され、ログインした全員に共有されます。</div>'
     + '<input id="c_photo" type="file" accept="image/*">'
-    + '<img id="c_photo_prev" class="thumb hidden" alt="名刺の写真">'
-    + '<button type="button" class="ghost hidden" id="c_photo_remove" style="color:var(--danger);">写真を削除する</button>'
+    + '<img id="c_photo_prev" class="thumb' + (c && c.photo ? "" : " hidden") + '" alt="名刺の写真"' + (c && c.photo ? ' src="' + c.photo + '"' : "") + '>'
+    + '<button type="button" class="ghost' + (c && c.photo ? "" : " hidden") + '" id="c_photo_remove" style="color:var(--danger);">写真を削除する</button>'
     + '<div class="row" style="margin-top:16px;"><button class="primary grow" id="save">保存する</button>'
     + '<button id="cancel">戻る</button></div>'
     + (c ? '<div style="margin-top:18px;"><button class="danger" id="del">この名刺を削除</button></div>' : "")
     + "</div>";
   app.innerHTML = html;
 
-  /* ---- 名刺写真 ---- */
-  var photoState = { blob: null, changed: false, removed: false };
+  /* ---- 名刺写真（data URLとしてFirestoreドキュメントに保存） ---- */
+  var photoState = { dataUrl: c ? (c.photo || "") : "", changed: false };
   var photoPrev = document.getElementById("c_photo_prev");
   var photoRemoveBtn = document.getElementById("c_photo_remove");
-  if (c) {
-    getPhoto(c.id).then(function (rec) {
-      if (!rec || !rec.blob) return;
-      var url = URL.createObjectURL(rec.blob);
-      mediaUrls.push(url);
-      photoPrev.src = url;
-      photoPrev.classList.remove("hidden");
-      photoRemoveBtn.classList.remove("hidden");
-    });
-  }
   document.getElementById("c_photo").addEventListener("change", function (ev) {
     var file = ev.target.files && ev.target.files[0];
     if (!file) return;
-    fileToResizedBlob(file).then(function (blob) {
-      photoState.blob = blob; photoState.changed = true; photoState.removed = false;
-      var url = URL.createObjectURL(blob);
-      mediaUrls.push(url);
-      photoPrev.src = url;
+    fileToResizedDataURL(file).then(function (dataUrl) {
+      photoState.dataUrl = dataUrl; photoState.changed = true;
+      photoPrev.src = dataUrl;
       photoPrev.classList.remove("hidden");
       photoRemoveBtn.classList.remove("hidden");
     }).catch(function () {
@@ -669,7 +784,7 @@ function renderContactForm(placeId, contactId) {
     });
   });
   photoRemoveBtn.addEventListener("click", function () {
-    photoState.blob = null; photoState.changed = false; photoState.removed = true;
+    photoState.dataUrl = ""; photoState.changed = true;
     photoPrev.classList.add("hidden");
     photoRemoveBtn.classList.add("hidden");
     document.getElementById("c_photo").value = "";
@@ -683,30 +798,27 @@ function renderContactForm(placeId, contactId) {
       dept: document.getElementById("c_dept").value,
       phone: document.getElementById("c_phone").value,
       email: document.getElementById("c_email").value,
-      note: document.getElementById("c_note").value
+      note: document.getElementById("c_note").value,
+      photo: photoState.dataUrl
     };
     if (!data.name.trim()) { alert("氏名を入れてください。"); return; }
-    var saved = c ? updateContact(db, c.id, data) : addContact(db, placeId, data);
-    var cid = saved ? saved.id : (c ? c.id : null);
-    var jobs = [];
-    if (cid) {
-      if (photoState.removed) jobs.push(deletePhoto(cid));
-      else if (photoState.changed && photoState.blob) jobs.push(savePhoto(cid, photoState.blob));
-    }
-    persist();
-    Promise.all(jobs).catch(function () {}).then(function () { go("place", placeId); });
+    var btn = document.getElementById("save");
+    btn.disabled = true;
+    var job = c ? updateCard(c.id, data) : createCard(placeId, data);
+    job.then(function () { go("place", placeId); })
+      .catch(function (e) { btn.disabled = false; alert("保存できませんでした：" + (e && e.message ? e.message : e)); });
   });
   if (c) {
     document.getElementById("del").addEventListener("click", function () {
-      if (!confirm("この名刺を削除しますか？\n名刺の写真も一緒に消えます。")) return;
-      deletePhoto(c.id);
-      deleteContact(db, c.id); persist(); go("place", placeId);
+      if (!confirm("この名刺を削除しますか？\n共有先の全員から消えます。")) return;
+      deleteCard(c.id).then(function () { go("place", placeId); })
+        .catch(function (e) { alert("削除できませんでした：" + (e && e.message ? e.message : e)); });
     });
   }
 }
 
-/* 写真を長辺1280px以下に縮小してJPEG化する（保存容量の節約） */
-function fileToResizedBlob(file) {
+/* 写真を長辺1280px以下に縮小してJPEGのdata URLにする（Firestore保存用） */
+function fileToResizedDataURL(file) {
   return new Promise(function (resolve, reject) {
     var url = URL.createObjectURL(file);
     var img = new Image();
@@ -720,10 +832,7 @@ function fileToResizedBlob(file) {
         canvas.height = Math.max(1, Math.round(h * scale));
         canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
         URL.revokeObjectURL(url);
-        if (!canvas.toBlob) { reject(new Error("toBlob未対応")); return; }
-        canvas.toBlob(function (b) {
-          if (b) resolve(b); else reject(new Error("画像の変換に失敗"));
-        }, "image/jpeg", 0.82);
+        resolve(canvas.toDataURL("image/jpeg", 0.82));
       } catch (e) { reject(e); }
     };
     img.onerror = function () { URL.revokeObjectURL(url); reject(new Error("画像を読み込めません")); };
@@ -732,8 +841,8 @@ function fileToResizedBlob(file) {
 }
 
 function renderVisitForm(placeId, visitId) {
-  var v = visitId ? db.visits.find(function (x) { return x.id === visitId; }) : null;
-  var contacts = contactsOf(db, placeId);
+  var v = visitId ? state.visits.find(function (x) { return x.id === visitId; }) : null;
+  var contacts = cardsOf(state, placeId);
   var curFeel = v ? v.feel : 2;
   var html = '<div class="card"><h3 style="margin-top:0;">' + (v ? "訪問記録を編集" : "訪問を記録する") + "</h3>"
     + '<label>訪問日</label><input id="v_date" type="date" value="' + esc(v ? v.date : todayStr()) + '">'
@@ -746,7 +855,7 @@ function renderVisitForm(placeId, visitId) {
     + '<label>訪問者（こちら側）</label><input id="v_visitor" value="' + esc(v ? v.visitor : "") + '">'
     + '<label>訪問の目的</label><input id="v_purpose" value="' + esc(v ? v.purpose : "") + '" placeholder="例：施設紹介、空き状況の案内、連携の相談">'
     + "<label>感触・反応</label><div class=\"feel-pick\" id=\"v_feel\">"
-    + FEELS.slice().reverse().map(function (f) {
+    + FEELS.map(function (f) {
       return '<button type="button" data-feel="' + f.v + '"' + (curFeel === f.v ? ' class="on"' : "") + ">" + f.label + "</button>";
     }).join("") + "</div>"
     + '<label>感触のメモ</label><textarea id="v_feelnote" placeholder="先方の反応、手応えの理由など">' + esc(v ? v.feelNote : "") + "</textarea>"
@@ -754,9 +863,9 @@ function renderVisitForm(placeId, visitId) {
     + '<label>次回アクション</label><input id="v_next" value="' + esc(v ? v.nextAction : "") + '" placeholder="例：資料を送る、来月もう一度訪問する">'
     + '<label>次回予定日</label><input id="v_nextdate" type="date" value="' + esc(v ? v.nextDate : "") + '">'
     + '<div class="section-title">面談の録音</div>'
-    + '<div class="warn">録音にはマイクの許可が必要です。Chrome / Edge など対応ブラウザでお使いください。'
-    + '対応ブラウザ（Chrome等）では録音と同時に文字起こしもできますが、これはブラウザの音声認識機能で、AIによる要約ではありません。'
-    + '録音はこの端末内（IndexedDB）に保存され、JSONバックアップには含まれません。</div>'
+    + '<div class="warn">録音音声はこの端末に保存されます。文字起こしは共有されます。<br>'
+    + '録音にはマイクの許可が必要です。Chrome / Edge など対応ブラウザでお使いください。'
+    + '対応ブラウザでは録音と同時に文字起こしもできますが、これはブラウザの音声認識機能で、AIによる要約ではありません。</div>'
     + (v ? '<div id="rec_saved"></div>' : "")
     + '<div class="rec-box">'
     + '<div class="row"><button type="button" id="rec_start">● 録音開始</button>'
@@ -796,7 +905,7 @@ function renderVisitForm(placeId, visitId) {
   function renderPendingAudios() {
     recPendingEl.innerHTML = pendingAudios.map(function (pa, i) {
       return '<div style="margin-top:10px;"><div class="small"><strong>録音（未保存）</strong>（' + fmtDur(pa.duration) + '）'
-        + '　このまま「保存する」を押すと記録に保存されます</div>'
+        + '　このまま「保存する」を押すと、この端末に保存されます</div>'
         + '<audio controls src="' + pa.url + '"></audio>'
         + (pa.transcript ? '<div class="transcript">' + esc(pa.transcript) + "</div>"
           + '<button type="button" class="ghost" data-pending-points="' + i + '">この文字起こしを「会話の要点」に反映</button>' : "")
@@ -824,7 +933,7 @@ function renderVisitForm(placeId, visitId) {
       recSavedEl.innerHTML = recs.map(function (r) {
         var url = URL.createObjectURL(r.blob);
         mediaUrls.push(url);
-        return '<div class="rec-box"><div class="small"><strong>録音</strong> ' + esc(fmtDateTime(r.createdAt)) + '（' + fmtDur(r.duration) + '）</div>'
+        return '<div class="rec-box"><div class="small"><strong>録音（この端末）</strong> ' + esc(fmtDateTime(r.createdAt)) + '（' + fmtDur(r.duration) + '）</div>'
           + '<audio controls src="' + url + '"></audio>'
           + (r.transcript ? '<div class="transcript">' + esc(r.transcript) + "</div>"
             + '<button type="button" class="ghost" data-saved-points="' + r.id + '">この文字起こしを「会話の要点」に反映</button>' : "")
@@ -877,11 +986,6 @@ function renderVisitForm(placeId, visitId) {
   }
 
   var currentSession = null;
-  function stopCurrentRecording() {
-    var s = currentSession;
-    if (!s) return;
-    if (s.mr.state !== "inactive") { try { s.mr.stop(); } catch (e) {} }
-  }
   recStartBtn.addEventListener("click", function () {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) {
       alert("このブラウザは録音に対応していません。Chrome / Edge などでお試しください。");
@@ -938,7 +1042,11 @@ function renderVisitForm(placeId, visitId) {
       alert("マイクの許可が得られませんでした。ブラウザの設定でマイクを許可してください。");
     });
   });
-  recStopBtn.addEventListener("click", function () { stopCurrentRecording(); });
+  recStopBtn.addEventListener("click", function () {
+    var s = currentSession;
+    if (!s) return;
+    if (s.mr.state !== "inactive") { try { s.mr.stop(); } catch (e) {} }
+  });
 
   document.getElementById("cancel").addEventListener("click", function () { go("place", placeId); });
   document.getElementById("save").addEventListener("click", function () {
@@ -955,44 +1063,44 @@ function renderVisitForm(placeId, visitId) {
     };
     if (!data.date) { alert("訪問日を入れてください。"); return; }
     if (currentSession) { alert("録音中です。先に「停止」を押してください。"); return; }
-    var savedVisit = v ? updateVisit(db, v.id, data) : addVisit(db, placeId, data);
-    persist();
-    var vid = savedVisit ? savedVisit.id : (v ? v.id : null);
-    if (vid && pendingAudios.length) {
-      var saveBtn = document.getElementById("save");
-      saveBtn.disabled = true;
-      Promise.all(pendingAudios.map(function (pa) {
-        return saveAudioRecord(vid, pa.blob, pa.duration, pa.transcript);
-      })).then(function () {
-        go("place", placeId);
-      }, function () {
-        alert("録音の保存に失敗しました。訪問記録自体は保存されています。");
-        go("place", placeId);
-      });
-    } else {
+    var btn = document.getElementById("save");
+    btn.disabled = true;
+    var job = v ? updateVisit(v.id, data).then(function () { return v.id; }) : createVisit(placeId, data);
+    job.then(function (vid) {
+      if (pendingAudios.length) {
+        return Promise.all(pendingAudios.map(function (pa) {
+          return saveAudioRecord(vid, pa.blob, pa.duration, pa.transcript);
+        })).then(function () { go("place", placeId); }, function () {
+          alert("録音の保存に失敗しました。訪問記録自体は保存されています。");
+          go("place", placeId);
+        });
+      }
       go("place", placeId);
-    }
+    }).catch(function (e) {
+      btn.disabled = false;
+      alert("保存できませんでした：" + (e && e.message ? e.message : e));
+    });
   });
 }
 
 function renderData() {
   var html = '<button class="ghost" id="back">← 一覧へ戻る</button>'
     + '<div class="card"><h3 style="margin-top:0;">データ管理</h3>'
-    + '<div class="warn">データはこの端末のブラウザ内にのみ保存されます（記録本体はlocalStorage、録音と名刺写真はIndexedDB）。'
-    + '端末やブラウザを変えると引き継がれないので、JSONで書き出して定期的にバックアップしてください。'
-    + 'なお、録音と名刺写真はJSONに含まれないため、JSONの読み込みや全消去を行うと一緒に消えます。</div>'
+    + '<div class="warn">記録はクラウド（Firebase）に保存され、Googleアカウントでログインした全員で共有されます。'
+    + '録音音声だけは各端末の中に保存されるため、JSONバックアップには含まれません。'
+    + '名刺写真は記録に含まれ、JSONにも含まれます。JSONの読み込みで置き換えると、現在の共有データはすべて入れ替わります（この端末の録音も消えます）。</div>'
     + '<div class="row"><button class="primary grow" id="exp">JSONを書き出す（バックアップ）</button></div>'
     + '<div class="row" style="margin-top:10px;"><button class="grow" id="imp">JSONを読み込む（復元）</button></div>'
     + '<div class="row" style="margin-top:10px;"><button class="danger grow" id="wipe">すべてのデータを消す</button></div>'
-    + '<p class="muted">登録件数：訪問先 ' + db.places.length + "件 ／ 名刺 " + db.contacts.length + "件 ／ 訪問記録 " + db.visits.length + "件</p>"
+    + '<p class="muted">登録件数：訪問先 ' + state.destinations.length + "件 ／ 名刺 " + state.cards.length + "件 ／ 訪問記録 " + state.visits.length + "件</p>"
     + "</div>";
   app.innerHTML = html;
   document.getElementById("back").addEventListener("click", function () { go("home"); });
   document.getElementById("exp").addEventListener("click", function () {
-    var blob = new Blob([JSON.stringify(db, null, 2)], { type: "application/json" });
+    var blob = new Blob([JSON.stringify(exportData(), null, 2)], { type: "application/json" });
     var a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
-    a.download = "outreach-visit-log-" + todayStr() + ".json";
+    a.download = "outreach-visit-log-web-" + todayStr() + ".json";
     a.click();
     setTimeout(function () { URL.revokeObjectURL(a.href); }, 2000);
   });
@@ -1005,22 +1113,49 @@ function renderData() {
     reader.onload = function () {
       try {
         var data = JSON.parse(reader.result);
-        if (!data || !Array.isArray(data.places) || !Array.isArray(data.visits) || !Array.isArray(data.contacts)) throw new Error("bad");
-        if (!confirm("現在のデータを、読み込んだ内容で置き換えます。よろしいですか？")) return;
-        db = data; persist(); clearAllMedia(); alert("読み込みました。"); go("home");
+        var normalized = normalizeImport(data);
+        if (!normalized) throw new Error("bad");
+        if (!confirm("現在の共有データを、読み込んだ内容で置き換えます。全員に反映されます。よろしいですか？")) { fileInput.value = ""; return; }
+        replaceAllData(normalized).then(function () {
+          return clearAllAudio();
+        }).then(function () {
+          alert("読み込みました。");
+          go("home");
+        }).catch(function (e) {
+          alert("読み込みに失敗しました：" + (e && e.message ? e.message : e));
+        });
       } catch (e) { alert("読み込めませんでした。ファイルを確認してください。"); }
       fileInput.value = "";
     };
     reader.readAsText(f);
   };
   document.getElementById("wipe").addEventListener("click", function () {
-    if (!confirm("すべてのデータを消します。録音・名刺写真も含め、復元できません。よろしいですか？")) return;
+    if (!confirm("すべてのデータを消します。共有先の全員から消え、復元できません。よろしいですか？")) return;
     if (!confirm("本当に消しますか？")) return;
-    db = emptyDB(); persist(); clearAllMedia(); go("home");
+    deleteAllDocs().then(function () { return clearAllAudio(); })
+      .then(function () { go("home"); })
+      .catch(function (e) { alert("削除に失敗しました：" + (e && e.message ? e.message : e)); });
   });
 }
 
+/* ============ 起動（認証状態に応じて画面を切り替える） ============ */
+document.getElementById("logoutBtn").addEventListener("click", function () {
+  signOut(auth).catch(function () {});
+});
 fab.addEventListener("click", function () { go("placeForm", null); });
+onAuthStateChanged(auth, function (user) {
+  currentUser = user || null;
+  if (currentUser) {
+    view = { name: "home", placeId: null, cardId: null, visitId: null };
+    startListeners();
+    render();
+  } else {
+    stopListeners();
+    state = { destinations: [], cards: [], visits: [] };
+    view = { name: "login", placeId: null, cardId: null, visitId: null };
+    render();
+  }
+});
 render();
 </script>
 </body>
