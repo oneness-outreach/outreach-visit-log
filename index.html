@@ -106,6 +106,10 @@ var FEELS = [
   { v: 2, label: "ふつう" },
   { v: 1, label: "様子見" }
 ];
+/* 訪問の目的の選択肢（3択チップ） */
+var PURPOSES = ["挨拶・顔つなぎ", "相談・調整", "情報提供・依頼"];
+/* 会話の要点にタップで追記できるよく使うフレーズ */
+var POINT_PHRASES = ["担当者と面会できた", "資料を渡した", "前向きな反応だった", "担当者不在だった", "次回に持ち越しになった"];
 var COLLECTIONS = ["destinations", "cards", "visits"];
 
 function uid() {
@@ -113,6 +117,18 @@ function uid() {
 }
 function trimStr(x) { return typeof x === "string" ? x.trim() : ""; }
 function validCategory(cat) { return CATEGORIES.indexOf(cat) >= 0 ? cat : "行政"; }
+/* チップの選択肢リストを作る。既存の値がプリセットに無ければ、追加の選択肢として末尾に足す */
+function chipOptions(presets, current) {
+  var opts = presets.slice();
+  var cur = trimStr(current);
+  if (cur && opts.indexOf(cur) < 0) opts.push(cur);
+  return opts;
+}
+/* フレーズを本文の末尾に追記する（既存文があれば改行でつなぐ） */
+function appendPhrase(text, phrase) {
+  var t = (typeof text === "string" ? text : "").replace(/\s+$/, "");
+  return t ? t + "\n" + phrase : phrase;
+}
 function validFeel(x) { return normalizeFeel(x); }
 /* 感触を現行の3段階（3=手応えあり／2=ふつう／1=様子見）に寄せる。
    文字列ラベルや範囲外の数値が来ても落ちないようにするための正規化。 */
@@ -200,6 +216,8 @@ function buildVisitPatch(data) {
   delete d.createdAt;
   delete d.destinationId;
   if (!data.date) delete d.date;
+  /* 次回アクションはフォームから入力しなくなったため、値が渡されなかったら既存データを消さない */
+  if (typeof data.nextAction !== "string") delete d.nextAction;
   return d;
 }
 function feelLabel(v) {
@@ -1328,6 +1346,8 @@ function renderVisitForm(placeId, visitId) {
   var v = visitId ? state.visits.find(function (x) { return x.id === visitId; }) : null;
   var contacts = cardsOf(state, placeId);
   var curFeel = v ? normalizeFeel(v.feel) : 2;
+  var curPurpose = v ? trimStr(v.purpose) : "";
+  var purposeOpts = chipOptions(PURPOSES, curPurpose);
   var html = '<div class="card"><h3 style="margin-top:0;">' + (v ? "訪問記録を編集" : "訪問を記録する") + "</h3>"
     + '<label>訪問日</label><input id="v_date" type="date" value="' + esc(v ? v.date : todayStr()) + '">'
     + '<label>面会相手</label><input id="v_met" list="contactNames" value="' + esc(v ? v.metPerson : "") + '" placeholder="名刺から選ぶか、そのまま入力">'
@@ -1337,15 +1357,21 @@ function renderVisitForm(placeId, visitId) {
       return '<option value="' + esc(c.name + (sub ? "（" + sub + "）" : "")) + '">';
     }).join("") + "</datalist>"
     + '<label>訪問者（こちら側）</label><input id="v_visitor" value="' + esc(v ? v.visitor : "") + '">'
-    + '<label>訪問の目的</label><input id="v_purpose" value="' + esc(v ? v.purpose : "") + '" placeholder="例：施設紹介、空き状況の案内、連携の相談">'
+    + "<label>訪問の目的</label><div class=\"feel-pick\" id=\"v_purpose\">"
+    + purposeOpts.map(function (p) {
+      return '<button type="button" data-purpose="' + esc(p) + '"' + (curPurpose === p ? ' class="on"' : "") + ">" + esc(p) + "</button>";
+    }).join("") + "</div>"
     + "<label>感触・反応</label><div class=\"feel-pick\" id=\"v_feel\">"
     + FEELS.map(function (f) {
       return '<button type="button" data-feel="' + f.v + '"' + (curFeel === f.v ? ' class="on"' : "") + ">" + f.label + "</button>";
     }).join("") + "</div>"
     + '<label>感触のメモ</label><textarea id="v_feelnote" placeholder="先方の反応、手応えの理由など">' + esc(v ? v.feelNote : "") + "</textarea>"
     + '<label>会話の要点</label><textarea id="v_points" placeholder="聞けたこと、先方からの質問・要望など">' + esc(v ? v.points : "") + "</textarea>"
-    + '<label>次回アクション</label><input id="v_next" value="' + esc(v ? v.nextAction : "") + '" placeholder="例：資料を送る、来月もう一度訪問する">'
-    + '<label>次回予定日</label><input id="v_nextdate" type="date" value="' + esc(v ? v.nextDate : "") + '">'
+    + '<div class="chips" id="v_point_phrases" style="margin-top:2px;">'
+    + POINT_PHRASES.map(function (p) {
+      return '<button type="button" class="chip" data-phrase="' + esc(p) + '">' + esc(p) + "</button>";
+    }).join("") + "</div>"
+    + '<label>次回予定日</label><input id="v_nextdate" type="date" value="' + esc(v ? v.nextDate : "") + '">' 
     + '<div class="section-title">面談の録音</div>'
     + '<div class="warn">録音音声はこの端末に保存されます。文字起こしは共有されます。<br>'
     + '録音にはマイクの許可が必要です。Chrome / Edge など対応ブラウザでお使いください。'
@@ -1368,6 +1394,26 @@ function renderVisitForm(placeId, visitId) {
     b.addEventListener("click", function () {
       curFeel = parseInt(b.getAttribute("data-feel"), 10);
       feelBtns.forEach(function (x) { x.classList.toggle("on", x === b); });
+    });
+  });
+
+  /* 目的チップ：タップで1つ選択（同じものを再タップで解除） */
+  var purposeBtns = app.querySelectorAll("#v_purpose [data-purpose]");
+  purposeBtns.forEach(function (b) {
+    b.addEventListener("click", function () {
+      var p = b.getAttribute("data-purpose");
+      curPurpose = (curPurpose === p) ? "" : p;
+      purposeBtns.forEach(function (x) {
+        x.classList.toggle("on", x.getAttribute("data-purpose") === curPurpose);
+      });
+    });
+  });
+
+  /* フレーズチップ：タップで「会話の要点」の末尾に追記 */
+  app.querySelectorAll("#v_point_phrases [data-phrase]").forEach(function (b) {
+    b.addEventListener("click", function () {
+      var ta = document.getElementById("v_points");
+      ta.value = appendPhrase(ta.value, b.getAttribute("data-phrase"));
     });
   });
 
@@ -1495,11 +1541,10 @@ function renderVisitForm(placeId, visitId) {
       date: document.getElementById("v_date").value,
       metPerson: document.getElementById("v_met").value,
       visitor: document.getElementById("v_visitor").value,
-      purpose: document.getElementById("v_purpose").value,
+      purpose: curPurpose,
       feel: curFeel,
       feelNote: document.getElementById("v_feelnote").value,
       points: document.getElementById("v_points").value,
-      nextAction: document.getElementById("v_next").value,
       nextDate: document.getElementById("v_nextdate").value
     };
     if (!data.date) { alert("訪問日を入れてください。"); return; }
