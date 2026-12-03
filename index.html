@@ -831,6 +831,33 @@ function buildVisitsCsv(data) {
   return "\uFEFF" + lines.join("\r\n") + "\r\n";
 }
 
+/* ============ スプレッドシート用CSV（名刺一覧を1件1行で出力） ============ */
+var CARD_CSV_HEADERS = ["訪問先", "分類", "氏名", "部署・役職", "電話", "メール", "登録日"];
+/* 訪問先・分類は、名刺が紐づく destinations から引く。登録日は createdAt（無ければ空欄） */
+function buildCardsCsv(data) {
+  var destById = {};
+  (data.destinations || []).forEach(function (d) { destById[d.id] = d; });
+  var cards = (data.cards || []).slice().sort(function (a, b) {
+    return String(a.createdAt || "").localeCompare(String(b.createdAt || ""));
+  });
+  var lines = [CARD_CSV_HEADERS.map(csvEscape).join(",")];
+  cards.forEach(function (c) {
+    var d = destById[c.destinationId] || {};
+    var deptTitle = [trimStr(c.dept), trimStr(c.title)].filter(function (x) { return x; }).join(" ");
+    var row = [
+      d.name || "",
+      d.category || "",
+      c.name || "",
+      deptTitle,
+      c.phone || "",
+      c.email || "",
+      c.createdAt ? fmtDateTime(c.createdAt) : ""
+    ];
+    lines.push(row.map(csvEscape).join(","));
+  });
+  return "\uFEFF" + lines.join("\r\n") + "\r\n";
+}
+
 
 /* ============ 画面層 ============ */
 var view = { name: "home", placeId: null, cardId: null, visitId: null };
@@ -1830,7 +1857,8 @@ function renderData() {
     + '名刺写真は記録にもJSONにも入ります。JSONを読み込んで置き換えると、今の共有データは全部入れ替わります（この端末の録音も消えます）。</div>'
     + '<div class="row"><button class="primary grow" id="exp">JSONを書き出す（バックアップ）</button></div>'
     + '<div class="row" style="margin-top:10px;"><button class="grow" id="expCsv">スプレッドシート用に書き出す（CSV）</button></div>'
-    + '<p class="muted">CSVは訪問記録を1行ずつ並べた表です。ExcelやGoogleスプレッドシートで開けます（このアプリへの読み込みには使えません）。</p>'
+    + '<div class="row" style="margin-top:10px;"><button class="grow" id="expCardsCsv">名刺一覧を書き出す（CSV）</button></div>'
+    + '<p class="muted">CSVは訪問記録を1行ずつ並べた表です。名刺一覧のCSVは、名刺を1件ずつ並べた表です。ExcelやGoogleスプレッドシートで開けます（このアプリへの読み込みには使えません）。</p>'
     + '<div class="row" style="margin-top:10px;"><button class="grow" id="imp">JSONを読み込む（復元）</button></div>'
     + '<div class="row" style="margin-top:10px;"><button class="danger grow" id="wipe">すべてのデータを消す</button></div>'
     + '<p class="muted">登録件数：訪問先 ' + state.destinations.length + "件 ／ 名刺 " + state.cards.length + "件 ／ 訪問記録 " + state.visits.length + "件</p>"
@@ -1850,6 +1878,14 @@ function renderData() {
     var a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
     a.download = "outreach-visits-" + todayStr().replace(/-/g, "") + ".csv";
+    a.click();
+    setTimeout(function () { URL.revokeObjectURL(a.href); }, 2000);
+  });
+  document.getElementById("expCardsCsv").addEventListener("click", function () {
+    var blob = new Blob([buildCardsCsv(exportData())], { type: "text/csv;charset=utf-8" });
+    var a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "outreach-cards-" + todayStr().replace(/-/g, "") + ".csv";
     a.click();
     setTimeout(function () { URL.revokeObjectURL(a.href); }, 2000);
   });
