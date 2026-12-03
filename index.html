@@ -587,6 +587,53 @@ function exportData() {
   };
 }
 
+/* ============ スプレッドシート用CSV（訪問記録を1行ずつに展開） ============ */
+var CSV_HEADERS = ["訪問日", "訪問先", "分類", "面会相手", "部署・役職", "電話", "メール",
+  "訪問者", "目的", "感触", "感触メモ", "会話の要点", "次回アクション", "フォロー日"];
+function csvEscape(value) {
+  var s = value == null ? "" : String(value);
+  if (/[",\r\n]/.test(s)) return '"' + s.replace(/"/g, '""') + '"';
+  return s;
+}
+/* 部署・役職・電話・メールは、面会相手の氏名が一致する名刺（同じ訪問先のもの）から補う */
+function buildVisitsCsv(data) {
+  var destById = {};
+  (data.destinations || []).forEach(function (d) { destById[d.id] = d; });
+  var cardByDestName = {};
+  (data.cards || []).forEach(function (c) {
+    var key = c.destinationId + "\n" + (c.name || "");
+    if (!cardByDestName[key]) cardByDestName[key] = c;
+  });
+  var visits = (data.visits || []).slice().sort(function (a, b) {
+    return String(a.date || "").localeCompare(String(b.date || "")) ||
+      String(a.createdAt || "").localeCompare(String(b.createdAt || ""));
+  });
+  var lines = [CSV_HEADERS.map(csvEscape).join(",")];
+  visits.forEach(function (v) {
+    var d = destById[v.destinationId] || {};
+    var card = v.metPerson ? cardByDestName[v.destinationId + "\n" + v.metPerson] : null;
+    var deptTitle = card ? [trimStr(card.dept), trimStr(card.title)].filter(function (x) { return x; }).join(" ") : "";
+    var row = [
+      v.date || "",
+      d.name || "",
+      d.category || "",
+      v.metPerson || "",
+      deptTitle,
+      card ? (card.phone || "") : "",
+      card ? (card.email || "") : "",
+      v.visitor || "",
+      v.purpose || "",
+      feelLabel(v.feel),
+      v.feelNote || "",
+      v.points || "",
+      v.nextAction || "",
+      v.nextDate || ""
+    ];
+    lines.push(row.map(csvEscape).join(","));
+  });
+  return "\uFEFF" + lines.join("\r\n") + "\r\n";
+}
+
 
 /* ============ 画面層 ============ */
 var view = { name: "home", placeId: null, cardId: null, visitId: null };
@@ -1484,6 +1531,8 @@ function renderData() {
     + '録音音声だけは各端末の中に保存されるため、JSONバックアップには含まれません。'
     + '名刺写真は記録に含まれ、JSONにも含まれます。JSONの読み込みで置き換えると、現在の共有データはすべて入れ替わります（この端末の録音も消えます）。</div>'
     + '<div class="row"><button class="primary grow" id="exp">JSONを書き出す（バックアップ）</button></div>'
+    + '<div class="row" style="margin-top:10px;"><button class="grow" id="expCsv">スプレッドシート用に書き出す（CSV）</button></div>'
+    + '<p class="muted">CSVは訪問記録を1行ずつの表にしたもので、ExcelやGoogleスプレッドシートで開けます（読み込みには使えません）。</p>'
     + '<div class="row" style="margin-top:10px;"><button class="grow" id="imp">JSONを読み込む（復元）</button></div>'
     + '<div class="row" style="margin-top:10px;"><button class="danger grow" id="wipe">すべてのデータを消す</button></div>'
     + '<p class="muted">登録件数：訪問先 ' + state.destinations.length + "件 ／ 名刺 " + state.cards.length + "件 ／ 訪問記録 " + state.visits.length + "件</p>"
@@ -1495,6 +1544,14 @@ function renderData() {
     var a = document.createElement("a");
     a.href = URL.createObjectURL(blob);
     a.download = "outreach-visit-log-web-" + todayStr() + ".json";
+    a.click();
+    setTimeout(function () { URL.revokeObjectURL(a.href); }, 2000);
+  });
+  document.getElementById("expCsv").addEventListener("click", function () {
+    var blob = new Blob([buildVisitsCsv(exportData())], { type: "text/csv;charset=utf-8" });
+    var a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "outreach-visits-" + todayStr().replace(/-/g, "") + ".csv";
     a.click();
     setTimeout(function () { URL.revokeObjectURL(a.href); }, 2000);
   });
