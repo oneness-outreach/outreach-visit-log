@@ -293,7 +293,7 @@ function createTranscriptCollector() {
 /* ============ AI要約：純粋ヘルパー（テスト対象） ============ */
 /* 関数URLが差し込み済みかどうか（プレースホルダや空なら未準備） */
 function summaryUrlReady(url) {
-  return typeof url === "string" && !!url.trim() && url !== "https://asia-northeast1-outreach-visit-log.cloudfunctions.net/summarize";
+  return typeof url === "string" && /^https:\/\//.test(url.trim()) && url.trim() !== "__SUMMARY_FUNCTION_URL__";
 }
 /* 合言葉の読み書き（storageは localStorage 互換オブジェクト。無い・失敗時は空扱い） */
 function readAccessCode(storage) {
