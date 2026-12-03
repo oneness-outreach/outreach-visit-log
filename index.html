@@ -294,11 +294,18 @@ function idbOpen() {
   if (_idbPromise) return _idbPromise;
   _idbPromise = new Promise(function (resolve, reject) {
     if (typeof indexedDB === "undefined") { reject(new Error("IndexedDB未対応")); return; }
-    var req = indexedDB.open(IDB_NAME, 1);
+    var req = indexedDB.open(IDB_NAME, 2);
     req.onupgradeneeded = function () {
       var d = req.result;
       if (!d.objectStoreNames.contains("audio")) {
         d.createObjectStore("audio", { keyPath: "id" }).createIndex("visitId", "visitId", { unique: false });
+      }
+      if (!d.objectStoreNames.contains("draftSessions")) {
+        d.createObjectStore("draftSessions", { keyPath: "id" });
+      }
+      if (!d.objectStoreNames.contains("draftChunks")) {
+        d.createObjectStore("draftChunks", { keyPath: "id", autoIncrement: true })
+          .createIndex("sessionId", "sessionId", { unique: false });
       }
     };
     req.onsuccess = function () { resolve(req.result); };
@@ -334,6 +341,16 @@ function idbGetAllByIndex(storeName, indexName, key) {
     return _idbReq(d.transaction(storeName, "readonly").objectStore(storeName).index(indexName).getAll(key));
   }).catch(function () { return []; });
 }
+function idbGet(storeName, id) {
+  return idbOpen().then(function (d) {
+    return _idbReq(d.transaction(storeName, "readonly").objectStore(storeName).get(id));
+  }).catch(function () { return null; });
+}
+function idbGetAll(storeName) {
+  return idbOpen().then(function (d) {
+    return _idbReq(d.transaction(storeName, "readonly").objectStore(storeName).getAll());
+  }).catch(function () { return []; });
+}
 function idbDeleteByIndex(storeName, indexName, key) {
   return idbOpen().then(function (d) {
     return new Promise(function (resolve) {
@@ -366,7 +383,90 @@ function listAudio(visitId) {
 }
 function deleteAudio(id) { return idbDelete("audio", id); }
 function deleteAudioForVisit(visitId) { return idbDeleteByIndex("audio", "visitId", visitId); }
-function clearAllAudio() { return idbClear("audio"); }
+function clearAllAudio() {
+  return Promise.all([idbClear("audio"), idbClear("draftChunks"), idbClear("draftSessions")]);
+}
+
+/* ============ 録音の下書き保存（逐次保存・復旧用） ============
+   録音中のチャンクを約1秒ごとにIndexedDBへ逃がす。ブラウザが落ちても、
+   最後のチャンクまで残っていれば次回起動時に復旧できる。 */
+function createRecordingDraft(id, mimeType) {
+  var rec = {
+    id: id, status: "recording", mimeType: mimeType || "",
+    startedAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+    duration: 0, transcript: "", chunkCount: 0
+  };
+  return idbPut("draftSessions", rec).then(function () { return rec; });
+}
+function appendRecordingDraftChunk(sessionId, seq, chunk, patch) {
+  var row = { sessionId: sessionId, seq: seq, blob: chunk, type: chunk.type || "" };
+  return idbPut("draftChunks", row).then(function () {
+    return idbGet("draftSessions", sessionId);
+  }).then(function (rec) {
+    if (!rec) return null;
+    rec.status = "recording";
+    rec.chunkCount = seq;
+    rec.duration = Math.max(rec.duration || 0, (patch && patch.duration) || 0);
+    if (patch && typeof patch.transcript === "string") rec.transcript = patch.transcript;
+    rec.updatedAt = new Date().toISOString();
+    return idbPut("draftSessions", rec).then(function () { return rec; });
+  });
+}
+function completeRecordingDraft(sessionId, duration, transcript) {
+  return idbGet("draftSessions", sessionId).then(function (rec) {
+    if (!rec) return null;
+    rec.status = "stopped";
+    rec.duration = Math.max(rec.duration || 0, duration || 0);
+    if (typeof transcript === "string") rec.transcript = transcript;
+    rec.updatedAt = new Date().toISOString();
+    return idbPut("draftSessions", rec).then(function () { return rec; });
+  });
+}
+function loadRecordingDraftChunks(sessionId) {
+  return idbGetAllByIndex("draftChunks", "sessionId", sessionId).then(function (rows) {
+    return rows.slice().sort(function (a, b) { return (a.seq || 0) - (b.seq || 0); });
+  });
+}
+function buildBlobFromDraft(session, rows) {
+  var parts = rows.map(function (r) { return r.blob; }).filter(function (b) { return b && b.size; });
+  if (!parts.length) return null;
+  return new Blob(parts, { type: session.mimeType || (parts[0] && parts[0].type) || "audio/webm" });
+}
+function listRecoverableRecordingDrafts(excludedIds) {
+  excludedIds = excludedIds || {};
+  function isExcluded(id) {
+    if (!excludedIds) return false;
+    if (typeof excludedIds.has === "function") return excludedIds.has(id);
+    return !!excludedIds[id];
+  }
+  return idbGetAll("draftSessions").then(function (sessions) {
+    var candidates = sessions.filter(function (s) {
+      return s && (s.status === "recording" || s.status === "stopped") && !isExcluded(s.id) && (s.chunkCount || 0) > 0;
+    }).sort(function (a, b) { return String(b.startedAt || "").localeCompare(String(a.startedAt || "")); });
+    var chain = Promise.resolve(null);
+    candidates.forEach(function (s) {
+      chain = chain.then(function (found) {
+        if (found) return found;
+        return loadRecordingDraftChunks(s.id).then(function (rows) {
+          var blob = buildBlobFromDraft(s, rows);
+          if (!blob) return null;
+          return {
+            draftId: s.id, blob: blob, duration: s.duration || 0,
+            transcript: s.transcript || "", startedAt: s.startedAt || "",
+            url: URL.createObjectURL(blob)
+          };
+        });
+      });
+    });
+    return chain;
+  }).catch(function () { return null; });
+}
+function deleteRecordingDraft(sessionId) {
+  if (!sessionId) return Promise.resolve();
+  return idbDeleteByIndex("draftChunks", "sessionId", sessionId).then(function () {
+    return idbDelete("draftSessions", sessionId);
+  });
+}
 
 /* ============ 録音エンジン（共通：ホーム／訪問記録フォームで共用） ============
    MediaRecorderで録音し、対応ブラウザでは音声認識で文字起こしも並行する。
@@ -405,10 +505,46 @@ function startRecordingSession(handlers) {
   var session = {
     aborted: false, finished: false,
     mr: null, stream: null, recog: null, timer: null,
-    collector: createTranscriptCollector(), startedAt: 0, chunks: []
+    collector: createTranscriptCollector(), startedAt: 0, chunks: [],
+    draftId: null, draftSeq: 0, draftWriteChain: Promise.resolve(),
+    wakeLock: null, wakeLockWanted: false, visibilityHandler: null
   };
+  function requestWakeLock() {
+    if (!session.wakeLockWanted || session.finished) return;
+    if (!navigator.wakeLock || typeof navigator.wakeLock.request !== "function") return;
+    try {
+      var req = navigator.wakeLock.request("screen");
+      if (!req || typeof req.then !== "function") return;
+      req.then(function (lock) {
+        if (session.finished || !session.wakeLockWanted) {
+          if (lock && typeof lock.release === "function") lock.release().catch(function () {});
+          return;
+        }
+        session.wakeLock = lock || null;
+        if (lock && typeof lock.addEventListener === "function") {
+          lock.addEventListener("release", function () {
+            if (session.wakeLock === lock) session.wakeLock = null;
+          });
+        }
+      }).catch(function () {
+        /* Wake Lockが使えなくても録音は続ける */
+        session.wakeLock = null;
+      });
+    } catch (e) {
+      session.wakeLock = null;
+    }
+  }
   function cleanup() {
     if (session.timer) { clearInterval(session.timer); session.timer = null; }
+    session.wakeLockWanted = false;
+    if (session.visibilityHandler && typeof document !== "undefined" && document.removeEventListener) {
+      document.removeEventListener("visibilitychange", session.visibilityHandler);
+      session.visibilityHandler = null;
+    }
+    if (session.wakeLock && typeof session.wakeLock.release === "function") {
+      try { session.wakeLock.release().catch(function () {}); } catch (e) {}
+      session.wakeLock = null;
+    }
     if (session.recog) { session.recog.stop(); session.recog = null; }
     if (session.stream) {
       session.stream.getTracks().forEach(function (t) { t.stop(); });
@@ -421,6 +557,17 @@ function startRecordingSession(handlers) {
     cleanup();
     if (handlers.onStop) handlers.onStop(result);
   }
+  function settleStop(result) {
+    if (!session.draftId) { finish(result); return; }
+    var duration = result ? result.duration : ((Date.now() - session.startedAt) / 1000);
+    session.draftWriteChain.then(function () {
+      return completeRecordingDraft(session.draftId, duration, session.collector.text());
+    }).catch(function () { return null; }).then(function () {
+      finish(result);
+    }, function () {
+      finish(result);
+    });
+  }
   session.stop = function () {
     if (session.mr && session.mr.state !== "inactive") { try { session.mr.stop(); } catch (e) {} }
     else if (!session.mr) session.abort();
@@ -428,7 +575,7 @@ function startRecordingSession(handlers) {
   session.abort = function () {
     session.aborted = true;
     if (session.mr && session.mr.state !== "inactive") { try { session.mr.stop(); } catch (e) {} }
-    else finish(null);
+    else settleStop(null);
   };
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia || !window.MediaRecorder) {
     finish(null);
@@ -450,19 +597,51 @@ function startRecordingSession(handlers) {
     session.recog = startSpeechRecognitionInto(session.collector, function () {
       if (handlers.onText) handlers.onText();
     });
-    mr.ondataavailable = function (e) { if (e.data && e.data.size) session.chunks.push(e.data); };
+    mr.ondataavailable = function (e) {
+      if (!e.data || !e.data.size) return;
+      session.chunks.push(e.data);
+      if (!session.draftId) return;
+      var seq = ++session.draftSeq;
+      var chunk = e.data;
+      var elapsed = session.startedAt ? (Date.now() - session.startedAt) / 1000 : 0;
+      var text = session.collector.text();
+      session.draftWriteChain = session.draftWriteChain.then(function () {
+        return appendRecordingDraftChunk(session.draftId, seq, chunk, { duration: elapsed, transcript: text });
+      }).catch(function () { return null; });
+    };
     mr.onstop = function () {
-      if (session.aborted) { finish(null); return; }
+      if (session.aborted) { settleStop(null); return; }
       var blob = new Blob(session.chunks, { type: mr.mimeType || mime || "audio/webm" });
       var dur = (Date.now() - session.startedAt) / 1000;
-      finish({ blob: blob, duration: dur, transcript: session.collector.text() });
+      settleStop({
+        blob: blob, duration: dur, transcript: session.collector.text(),
+        draftId: session.draftId || null
+      });
     };
-    session.startedAt = Date.now();
-    session.timer = setInterval(function () {
-      if (handlers.onTick) handlers.onTick((Date.now() - session.startedAt) / 1000);
-    }, 500);
-    if (handlers.onTick) handlers.onTick(0);
-    try { mr.start(1000); } catch (e) { finish(null); }
+    var draftId = uid();
+    createRecordingDraft(draftId, mime || "audio/webm").then(function () {
+      session.draftId = draftId;
+    }).catch(function () {
+      session.draftId = null;
+    }).then(function () {
+      if (session.finished || session.aborted) { settleStop(null); return; }
+      session.startedAt = Date.now();
+      session.timer = setInterval(function () {
+        if (handlers.onTick) handlers.onTick((Date.now() - session.startedAt) / 1000);
+      }, 500);
+      if (handlers.onTick) handlers.onTick(0);
+      session.wakeLockWanted = true;
+      if (typeof document !== "undefined" && document.addEventListener) {
+        session.visibilityHandler = function () {
+          if (document.visibilityState === "visible") requestWakeLock();
+        };
+        document.addEventListener("visibilitychange", session.visibilityHandler);
+      }
+      try {
+        mr.start(1000);
+        requestWakeLock();
+      } catch (e) { finish(null); }
+    });
   }).catch(function () {
     if (handlers.onError) handlers.onError("permission");
     finish(null);
@@ -662,6 +841,29 @@ var mediaUrls = [];
 var activeRecAbort = null;
 var homeRec = { session: null, pending: null };
 var pendingVisitAudio = null;
+var recoveredDraft = null;
+var recoveryDraftLoaded = false;
+var recoveryDraftChecking = false;
+function excludedDraftIds() {
+  var ids = new Set();
+  if (homeRec.session && homeRec.session.draftId) ids.add(homeRec.session.draftId);
+  if (homeRec.pending && homeRec.pending.draftId) ids.add(homeRec.pending.draftId);
+  if (pendingVisitAudio && pendingVisitAudio.draftId) ids.add(pendingVisitAudio.draftId);
+  return ids;
+}
+function refreshRecoveredDraft() {
+  if (recoveryDraftLoaded || recoveryDraftChecking || recoveredDraft || homeRec.session || homeRec.pending) return;
+  recoveryDraftChecking = true;
+  listRecoverableRecordingDrafts(excludedDraftIds()).then(function (item) {
+    recoveredDraft = item;
+    recoveryDraftLoaded = true;
+    recoveryDraftChecking = false;
+    if (item && view.name === "home") render();
+  }).catch(function () {
+    recoveryDraftLoaded = true;
+    recoveryDraftChecking = false;
+  });
+}
 function releaseMediaUrls() {
   mediaUrls.forEach(function (u) { try { URL.revokeObjectURL(u); } catch (e) {} });
   mediaUrls = [];
@@ -745,7 +947,18 @@ function renderHomeRecCard() {
       html += '<div class="muted" style="margin-top:8px;">付ける先がありません。先に訪問先の登録を。</div>';
     }
     html += '<div class="row" style="margin-top:10px;"><button type="button" class="ghost" id="home_rec_discard" style="color:var(--danger);">この録音を破棄</button></div>';
+  } else if (recoveredDraft) {
+    var rd = recoveredDraft;
+    html += '<div class="warn" style="margin-bottom:10px;"><strong>前回の録音が残っています</strong>'
+      + (rd.startedAt ? '（' + esc(fmtDateTime(rd.startedAt)) + '）' : '') + '（' + fmtDur(rd.duration) + '）'
+      + '<audio controls src="' + rd.url + '"></audio>'
+      + (rd.transcript ? '<div class="transcript">' + esc(rd.transcript) + "</div>" : "")
+      + '<div class="row" style="margin-top:8px;"><button type="button" class="primary grow" id="home_rec_recover_use">この録音を使う</button>'
+      + '<button type="button" id="home_rec_recover_discard" style="color:var(--danger);">破棄</button></div></div>'
+      + '<button type="button" class="rec-btn" id="home_rec_start">● 録音する</button>'
+      + '<div class="muted" style="margin-top:6px;">面談をその場で録音。止めたあと、付ける訪問記録を選べます。音声はこの端末に保存。</div>';
   } else {
+    refreshRecoveredDraft();
     html += '<button type="button" class="rec-btn" id="home_rec_start">● 録音する</button>'
       + '<div class="muted" style="margin-top:6px;">面談をその場で録音。止めたあと、付ける訪問記録を選べます。音声はこの端末に保存。</div>';
   }
@@ -753,6 +966,26 @@ function renderHomeRecCard() {
   return html;
 }
 function attachHomeRecHandlers() {
+  var recoverUseBtn = document.getElementById("home_rec_recover_use");
+  if (recoverUseBtn) recoverUseBtn.addEventListener("click", function () {
+    if (!recoveredDraft) return;
+    homeRec.pending = recoveredDraft;
+    recoveredDraft = null;
+    recoveryDraftLoaded = true;
+    render();
+  });
+  var recoverDiscardBtn = document.getElementById("home_rec_recover_discard");
+  if (recoverDiscardBtn) recoverDiscardBtn.addEventListener("click", function () {
+    if (!recoveredDraft) return;
+    if (!confirm("前回の録音を破棄しますか？")) return;
+    var draft = recoveredDraft;
+    recoveredDraft = null;
+    deleteRecordingDraft(draft.draftId).catch(function () {}).then(function () {
+      try { URL.revokeObjectURL(draft.url); } catch (e) {}
+      recoveryDraftLoaded = false;
+      render();
+    });
+  });
   var startBtn = document.getElementById("home_rec_start");
   if (startBtn) startBtn.addEventListener("click", startHomeRecording);
   var stopBtn = document.getElementById("home_rec_stop");
@@ -767,6 +1000,8 @@ function attachHomeRecHandlers() {
     var vid = sel.value;
     attachBtn.disabled = true;
     saveAudioRecord(vid, pa.blob, pa.duration, pa.transcript).then(function () {
+      return pa.draftId ? deleteRecordingDraft(pa.draftId) : null;
+    }).then(function () {
       try { URL.revokeObjectURL(pa.url); } catch (e) {}
       homeRec.pending = null;
       var v = state.visits.find(function (x) { return x.id === vid; });
@@ -790,8 +1025,15 @@ function attachHomeRecHandlers() {
   if (discardBtn) discardBtn.addEventListener("click", function () {
     if (!confirm("この録音を破棄しますか？")) return;
     if (homeRec.pending) {
-      try { URL.revokeObjectURL(homeRec.pending.url); } catch (e) {}
+      var pa = homeRec.pending;
       homeRec.pending = null;
+      var job = pa.draftId ? deleteRecordingDraft(pa.draftId) : Promise.resolve();
+      job.catch(function () {}).then(function () {
+        try { URL.revokeObjectURL(pa.url); } catch (e) {}
+        recoveryDraftLoaded = false;
+        render();
+      });
+      return;
     }
     render();
   });
@@ -819,8 +1061,11 @@ function startHomeRecording() {
       if (result) {
         homeRec.pending = {
           blob: result.blob, duration: result.duration,
-          transcript: result.transcript, url: URL.createObjectURL(result.blob)
+          transcript: result.transcript, url: URL.createObjectURL(result.blob),
+          draftId: result.draftId || null
         };
+      } else {
+        recoveryDraftLoaded = false;
       }
       if (view.name === "home") render();
     }
@@ -1449,8 +1694,10 @@ function renderVisitForm(placeId, visitId) {
     recPendingEl.querySelectorAll("[data-pending-del]").forEach(function (b) {
       b.addEventListener("click", function () {
         var i = parseInt(b.getAttribute("data-pending-del"), 10);
-        try { URL.revokeObjectURL(pendingAudios[i].url); } catch (e) {}
+        var pa = pendingAudios[i];
+        try { URL.revokeObjectURL(pa.url); } catch (e) {}
         pendingAudios.splice(i, 1);
+        if (pa && pa.draftId) deleteRecordingDraft(pa.draftId).catch(function () {});
         renderPendingAudios();
       });
     });
@@ -1514,10 +1761,11 @@ function renderVisitForm(placeId, visitId) {
         recStopBtn.disabled = true;
         recStatusEl.textContent = "";
         recStatusEl.classList.remove("rec-live");
-        if (!result) return;
+        if (!result) { recoveryDraftLoaded = false; return; }
         pendingAudios.push({
           blob: result.blob, duration: result.duration,
-          transcript: result.transcript, url: URL.createObjectURL(result.blob)
+          transcript: result.transcript, url: URL.createObjectURL(result.blob),
+          draftId: result.draftId || null
         });
         renderPendingAudios();
       }
@@ -1535,7 +1783,10 @@ function renderVisitForm(placeId, visitId) {
     if (currentSession) currentSession.stop();
   });
 
-  document.getElementById("cancel").addEventListener("click", function () { go("place", placeId); });
+  document.getElementById("cancel").addEventListener("click", function () {
+    if (pendingAudios.some(function (pa) { return !!pa.draftId; })) recoveryDraftLoaded = false;
+    go("place", placeId);
+  });
   document.getElementById("save").addEventListener("click", function () {
     var data = {
       date: document.getElementById("v_date").value,
@@ -1555,7 +1806,9 @@ function renderVisitForm(placeId, visitId) {
     job.then(function (vid) {
       if (pendingAudios.length) {
         return Promise.all(pendingAudios.map(function (pa) {
-          return saveAudioRecord(vid, pa.blob, pa.duration, pa.transcript);
+          return saveAudioRecord(vid, pa.blob, pa.duration, pa.transcript).then(function () {
+            return pa.draftId ? deleteRecordingDraft(pa.draftId) : null;
+          });
         })).then(function () { go("place", placeId); }, function () {
           alert("録音は保存できませんでした。訪問記録のほうは保存されています。");
           go("place", placeId);
