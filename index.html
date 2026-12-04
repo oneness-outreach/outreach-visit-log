@@ -409,11 +409,13 @@ function normalizeLoginGuard(guard, now) {
    （auth/invalid-credential、auth/wrong-password、auth/user-not-found、
    auth/invalid-login-credentials 等）。数える側を一覧方式にすると、
    一覧に無いコードが返った回だけ数え漏れてロックが1回分遅れるため、
-   パスワードの確認自体ができなかった失敗（通信エラー、Firebase側の
-   回数制限、時間切れ、設定エラー）だけを対象外にする */
+   パスワードの確認自体ができなかった失敗だけを対象外にする。
+   注意：auth/too-many-requests は「短時間に失敗が続いた」結果として返る
+   もの（連続失敗でFirebase側のスロットリングが効いた状態）であり、
+   間違いの蓄積そのものなので、対象外にせず1回と数える。対象外にするのは
+   純粋な通信障害・タイムアウト・内部エラー・設定エラーだけ */
 var LOGIN_TRANSIENT_CODES = [
   "auth/network-request-failed",   /* 通信エラー */
-  "auth/too-many-requests",        /* Firebase側で既に制限がかかっている */
   "auth/timeout",                  /* 時間切れ */
   "auth/internal-error",           /* Firebase側の一時的なエラー */
   "auth/operation-not-allowed"     /* ログイン方法自体が無効な設定 */
