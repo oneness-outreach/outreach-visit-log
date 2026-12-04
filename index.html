@@ -71,6 +71,11 @@
   .ocr-bar > div{height:100%; background:var(--accent); width:0%; transition:width .2s;}
   .empty{color:var(--sub); text-align:center; padding:26px 10px; font-size:14px;}
   a{color:var(--accent);}
+  .lock-overlay{position:fixed; inset:0; background:#ffffff; z-index:100; overflow-y:auto;
+    display:flex; justify-content:center; align-items:flex-start; padding:56px 16px 24px;}
+  .lock-box{width:100%; max-width:360px; border:1px solid var(--line); border-radius:4px; padding:20px 16px;}
+  .lock-box h2{margin:0 0 6px; font-size:20px;}
+  .lock-error{color:var(--danger); font-size:14px; margin:10px 0 0;}
 </style>
 </head>
 <body>
@@ -80,6 +85,15 @@
 </header>
 <div class="notice">リンクを知っている人は、ログインなしでそのまま使えます。名刺など個人情報が入っているので、扱いには気をつけて。</div>
 <main id="app"></main>
+<div id="lockScreen" class="lock-overlay hidden">
+  <div class="lock-box">
+    <h2>広報活動記録</h2>
+    <p class="muted" style="margin:0 0 12px;">合言葉を入力してください</p>
+    <input type="password" id="lockInput" autocomplete="off" placeholder="合言葉">
+    <p class="lock-error hidden" id="lockError">合言葉が違います</p>
+    <div class="row" style="margin-top:12px;"><button class="primary grow" id="lockOpen">開く</button></div>
+  </div>
+</div>
 <button class="fab hidden" id="fabAdd">＋ 訪問先を追加</button>
 <input type="file" id="importFile" accept="application/json" class="hidden">
 
@@ -115,6 +129,10 @@ var POINT_PHRASES = ["担当者と面会できた", "資料を渡した", "前�
 var SUMMARY_FUNCTION_URL = "https://asia-northeast1-outreach-visit-log.cloudfunctions.net/summarize";
 /* AI要約の合言葉を端末に保存するlocalStorageのキー */
 var ACCESS_CODE_KEY = "outreachVisitLogSummaryCode";
+/* アプリ全体の合言葉ロック。合言葉そのものは書かず、SHA-256ハッシュ（16進）だけを持つ */
+var APP_LOCK_HASH = "0fc876c0e9c6608dad145d6a8fa8f8b5ffa615a9df5bb61b577581cd3929a18b";
+/* ロック解除済みフラグを端末に保存するlocalStorageのキー（値にはハッシュを使う） */
+var UNLOCK_KEY = "outreachVisitLogUnlocked";
 var COLLECTIONS = ["destinations", "cards", "visits"];
 
 function uid() {
@@ -304,6 +322,31 @@ function writeAccessCode(storage, code) {
   try { if (storage) storage.setItem(ACCESS_CODE_KEY, typeof code === "string" ? code : ""); }
   catch (e) {}
 }
+/* ---- 合言葉ロック：純粋ヘルパー（テスト対象） ---- */
+/* バイト列を16進文字列にする */
+function bufferToHex(buf) {
+  var bytes = new Uint8Array(buf);
+  var out = "";
+  for (var i = 0; i < bytes.length; i++) out += ("0" + bytes[i].toString(16)).slice(-2);
+  return out;
+}
+/* 入力した合言葉のハッシュが、保存済みハッシュと合っているか */
+function passcodeHashMatches(hex) {
+  return typeof hex === "string" && hex === APP_LOCK_HASH;
+}
+/* ロック解除フラグの読み書き（値は合言葉のハッシュ。合言葉そのものは保存しない） */
+function readUnlocked(storage) {
+  try { return storage ? storage.getItem(UNLOCK_KEY) === APP_LOCK_HASH : false; }
+  catch (e) { return false; }
+}
+function writeUnlocked(storage) {
+  try { if (storage) storage.setItem(UNLOCK_KEY, APP_LOCK_HASH); } catch (e) {}
+}
+function clearUnlocked(storage) {
+  try { if (storage) storage.removeItem(UNLOCK_KEY); } catch (e) {}
+}
+/* ロック画面を出すかどうか（解除済みフラグが無ければ出す） */
+function shouldShowLock(storage) { return !readUnlocked(storage); }
 /* 要約リクエストの組み立て */
 function buildSummaryRequest(transcript, accessCode) {
   return {
@@ -986,6 +1029,40 @@ function defaultStorage() {
 }
 function getAccessCode() { return readAccessCode(defaultStorage()); }
 function setAccessCode(code) { writeAccessCode(defaultStorage(), code); }
+/* ---- 合言葉ロック：入力をハッシュ化して照合し、画面の表示を切り替える ---- */
+function checkPasscode(input) {
+  var text = typeof input === "string" ? input.trim() : "";
+  if (!text || !window.crypto || !crypto.subtle || !crypto.subtle.digest) return Promise.resolve(false);
+  var data = new TextEncoder().encode(text);
+  return crypto.subtle.digest("SHA-256", data).then(function (buf) {
+    return passcodeHashMatches(bufferToHex(buf));
+  }).catch(function () { return false; });
+}
+var lockScreenEl = document.getElementById("lockScreen");
+var lockInputEl = document.getElementById("lockInput");
+var lockErrorEl = document.getElementById("lockError");
+function showLockScreen() { if (lockScreenEl) lockScreenEl.classList.remove("hidden"); }
+function hideLockScreen() { if (lockScreenEl) lockScreenEl.classList.add("hidden"); }
+function tryUnlock() {
+  var input = lockInputEl ? lockInputEl.value : "";
+  checkPasscode(input).then(function (ok) {
+    if (!ok) { if (lockErrorEl) lockErrorEl.classList.remove("hidden"); return; }
+    writeUnlocked(defaultStorage());
+    setAccessCode(typeof input === "string" ? input.trim() : "");
+    if (lockErrorEl) lockErrorEl.classList.add("hidden");
+    if (lockInputEl) lockInputEl.value = "";
+    hideLockScreen();
+  });
+}
+/* ロックをかけ直す（解除フラグと要約の合言葉を消して、ロック画面に戻る） */
+function relockApp() {
+  clearUnlocked(defaultStorage());
+  setAccessCode("");
+  if (lockInputEl) lockInputEl.value = "";
+  if (lockErrorEl) lockErrorEl.classList.add("hidden");
+  showLockScreen();
+  window.scrollTo(0, 0);
+}
 /* 合言葉を返す。未保存なら初回だけ入力を求めて保存する（キャンセル時は ""） */
 function ensureAccessCode() {
   var code = getAccessCode();
@@ -2023,6 +2100,8 @@ function renderData() {
     + '<p class="muted">CSVは訪問記録を1行ずつ並べた表です。名刺一覧のCSVは、名刺を1件ずつ並べた表です。ExcelやGoogleスプレッドシートで開けます（このアプリへの読み込みには使えません）。</p>'
     + '<div class="row" style="margin-top:10px;"><button class="grow" id="sumCode">AI要約の合言葉を変更</button></div>'
     + '<p class="muted">合言葉はこの端末にだけ保存されます（今は' + (getAccessCode() ? "設定済み" : "未設定") + '）。AI要約は' + (summaryUrlReady(SUMMARY_FUNCTION_URL) ? "使えます" : "まだ準備中です") + '。</p>'
+    + '<div class="row" style="margin-top:10px;"><button class="grow" id="relock">この端末のロックをかけ直す</button></div>'
+    + '<p class="muted">次に開いたとき、合言葉を聞かれるようにします。合言葉を変えたときの確認用です。</p>'
     + '<div class="row" style="margin-top:10px;"><button class="grow" id="imp">JSONを読み込む（復元）</button></div>'
     + '<div class="row" style="margin-top:10px;"><button class="danger grow" id="wipe">すべてのデータを消す</button></div>'
     + '<p class="muted">登録件数：訪問先 ' + state.destinations.length + "件 ／ 名刺 " + state.cards.length + "件 ／ 訪問記録 " + state.visits.length + "件</p>"
@@ -2060,6 +2139,7 @@ function renderData() {
     alert(input.trim() ? "合言葉を保存しました。" : "合言葉を消しました。");
     render();
   });
+  document.getElementById("relock").addEventListener("click", function () { relockApp(); });
   var fileInput = document.getElementById("importFile");
   document.getElementById("imp").addEventListener("click", function () { fileInput.click(); });
   fileInput.onchange = function () {
@@ -2094,7 +2174,10 @@ function renderData() {
   });
 }
 
-/* ============ 起動（ログインなしでそのまま開始） ============ */
+/* ============ 起動（合言葉ロックの確認をしてから開始） ============ */
+document.getElementById("lockOpen").addEventListener("click", tryUnlock);
+if (lockInputEl) lockInputEl.addEventListener("keydown", function (e) { if (e.key === "Enter") tryUnlock(); });
+if (shouldShowLock(defaultStorage())) showLockScreen();
 fab.addEventListener("click", function () { go("placeForm", null); });
 startListeners();
 render();
