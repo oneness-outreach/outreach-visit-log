@@ -141,6 +141,9 @@ var POINT_PHRASES = ["担当者と面会できた", "資料を渡した", "前�
 var SUMMARY_FUNCTION_URL = "https://asia-northeast1-outreach-visit-log.cloudfunctions.net/summarize";
 /* AI要約の合言葉を端末に保存するlocalStorageのキー */
 var ACCESS_CODE_KEY = "outreachVisitLogSummaryCode";
+/* 名刺OCR（AI読み取り。Cloud Functions経由）。URLは関数のデプロイ後にここへ差し込む。
+   合言葉はAI要約と共用（ACCESS_CODE_KEY に保存した値を使う） */
+var CARD_OCR_FUNCTION_URL = "https://asia-northeast1-outreach-visit-log.cloudfunctions.net/cardOcr";
 /* ログイン判定・ロック解除（Cloud Functions経由）。URLは関数のデプロイ後にここへ差し込む */
 var LOGIN_FUNCTION_URL = "https://asia-northeast1-outreach-visit-log.cloudfunctions.net/staffLogin";
 var UNLOCK_FUNCTION_URL = "https://asia-northeast1-outreach-visit-log.cloudfunctions.net/staffUnlock";
@@ -465,6 +468,88 @@ function requestSummary(url, fetchImpl, transcript, accessCode) {
   });
 }
 /* ============ AI要約：純粋ヘルパーここまで ============ */
+
+/* ============ 名刺OCR（AI読み取り）：純粋ヘルパー（テスト対象） ============ */
+/* cardOcr リクエストの組み立て（合言葉はAI要約と共用） */
+function buildCardOcrRequest(image, accessCode) {
+  return {
+    code: typeof accessCode === "string" ? accessCode : "",
+    image: typeof image === "string" ? image : ""
+  };
+}
+/* cardOcr APIを呼ぶ。fetchImpl は (url, options) => Promise<Response> 互換。
+   成功時は {name, department, title, phone, email}（文字列、無ければ ""）を返し、
+   失敗時は Error（.status にHTTPステータス）を投げる */
+function requestCardOcr(url, fetchImpl, image, accessCode) {
+  var body = buildCardOcrRequest(image, accessCode);
+  if (!body.image) {
+    return Promise.reject(new Error("写真がありません"));
+  }
+  return fetchImpl(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body)
+  }).then(function (res) {
+    return res.json().catch(function () { return null; }).then(function (json) {
+      if (!res.ok) {
+        var err = new Error(json && json.error ? json.error : ("AI読み取りに失敗しました（" + res.status + "）"));
+        err.status = res.status;
+        throw err;
+      }
+      var f = (json && json.fields) || {};
+      function s(v) { return typeof v === "string" ? v : ""; }
+      return { name: s(f.name), department: s(f.department), title: s(f.title), phone: s(f.phone), email: s(f.email) };
+    });
+  });
+}
+/* AIの項目を parseBusinessCard の結果と同じ形に直す（applyOcrToCardForm を共用するため。
+   department は「機関名＋部署」の1欄なので dept 側へ寄せる） */
+function adaptAiCardFields(fields) {
+  var f = fields || {};
+  function s(v) { return typeof v === "string" ? v : ""; }
+  return {
+    name: s(f.name), org: "", dept: s(f.department),
+    title: s(f.title), phone: s(f.phone), email: s(f.email)
+  };
+}
+/* メール末尾のドット欠落を補完する（末尾のパターンだけを見て直す）。
+   例: example@gmailcom → example@gmail.com / example@abc.cojp → example@abc.co.jp */
+function completeEmailDomain(email) {
+  var at = String(email || "").lastIndexOf("@");
+  if (at < 0) return email;
+  var local = email.slice(0, at), domain = email.slice(at + 1);
+  if (!local || !domain) return email;
+  /* 〜cojp / 〜nejp など（.co.jp / .ne.jp のドットが両方落ちた形） */
+  var m = domain.match(/^(.*?)(co|ne|or|ac|go|ed)jp$/);
+  if (m && m[1]) {
+    var head = m[1].replace(/\.$/, "");
+    if (head) return local + "@" + head + "." + m[2] + ".jp";
+  }
+  /* 〜com / 〜net など（直前がドットなら正しい形なので触らない） */
+  m = domain.match(/^(.*?)(com|net|org|biz|info)$/);
+  if (m && m[1] && !m[1].endsWith(".")) return local + "@" + m[1] + "." + m[2];
+  /* 〜jp（直前がドットなら触らない） */
+  m = domain.match(/^(.*?)jp$/);
+  if (m && m[1] && !m[1].endsWith(".")) return local + "@" + m[1] + ".jp";
+  return email;
+}
+/* 端末内OCR（Tesseract）のテキストへ、メール候補の修復を前段でかける。
+   - 全角＠→@、全角ドット．→.（英数字の全角も半角へ）
+   - メール候補の中に入った空白を取り除く
+   - ドメイン末尾のドット欠落（〜com、〜cojp など）を補完する
+   修復して正しい形になった候補だけを置き換え、それ以外は元の文のまま返す */
+function repairOcrEmailText(rawText) {
+  if (!rawText) return "";
+  var text = String(rawText).replace(/[Ａ-Ｚａ-ｚ０-９]/g, function (ch) {
+    return String.fromCharCode(ch.charCodeAt(0) - 0xFEE0);
+  }).replace(/＠/g, "@").replace(/．/g, ".");
+  var candidateRe = /[A-Za-z0-9._%+\-]+(?:[ ]*[A-Za-z0-9._%+\-])*[ ]*@[ ]*[A-Za-z0-9.\-]+(?:[ ]*[A-Za-z0-9.\-])*/g;
+  return text.replace(candidateRe, function (m) {
+    var fixed = completeEmailDomain(m.replace(/\s+/g, ""));
+    return /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(fixed) ? fixed : m;
+  });
+}
+/* ============ 名刺OCR（AI読み取り）：純粋ヘルパーここまで ============ */
 
 /* ============ メディア層（IndexedDB：録音音声のみ端末内保存） ============
    録音音声は共有せず、この端末の IndexedDB に保存する。
@@ -1728,7 +1813,7 @@ function renderCardForm(placeId, cardId) {
     + '<label>メール</label><input id="c_email" value="' + esc(c ? c.email : "") + '" inputmode="email">'
     + '<label>メモ</label><textarea id="c_note">' + esc(c ? c.note : "") + "</textarea>"
     + '<label>名刺の写真</label>'
-    + '<div class="warn">写真は長辺1280pxに縮小して記録と一緒に保存され、職員みんなに共有されます。写真を選ぶと文字を読み取り、氏名・電話などを自動で入力します（読み取りはこの端末の中だけ。あとから手で直せます）。</div>'
+    + '<div class="warn">写真は長辺1280pxに縮小して記録と一緒に保存され、職員みんなに共有されます。写真を選ぶと文字を読み取り、氏名・電話などを自動で入力します（読み取りはAIが主で、うまくいかないときはこの端末の中でも読み取ります。あとから手で直せます）。</div>'
     + '<input id="c_photo" type="file" accept="image/*">'
     + '<img id="c_photo_prev" class="thumb' + (c && c.photo ? "" : " hidden") + '" alt="名刺の写真"' + (c && c.photo ? ' src="' + c.photo + '"' : "") + '>'
     + '<button type="button" class="ghost' + (c && c.photo ? "" : " hidden") + '" id="c_photo_remove" style="color:var(--danger);">写真を削除する</button>'
@@ -1781,21 +1866,41 @@ function renderCardForm(placeId, cardId) {
     ocrStatus.textContent = msg;
     ocrStatus.classList.remove("hidden");
   }
-  function runCardOcr() {
-    if (!photoState.dataUrl) return;
-    var myRun = ++ocrRunId;
-    ocrBtn.disabled = true;
-    setOcrStatus("文字を読み取り中…（初回は少し時間がかかります）");
+  /* AI読み取りを試す。合言葉はAI要約と共用（未保存なら1回だけ聞いて保存）。
+     401が返ったら保存済みの合言葉を消して1回だけ聞き直し、再試行する。
+     それでも駄目なら reject して端末内読み取りへフォールバックさせる */
+  function tryAiCardOcr() {
+    if (!summaryUrlReady(CARD_OCR_FUNCTION_URL)) {
+      return Promise.reject(new Error("AI読み取りはまだ準備中です"));
+    }
+    var code = ensureAccessCode();
+    if (!code) return Promise.reject(new Error("合言葉が入っていません"));
+    var doFetch = function (u, o) { return fetch(u, o); };
+    return requestCardOcr(CARD_OCR_FUNCTION_URL, doFetch, photoState.dataUrl, code)
+      .catch(function (e) {
+        if (e && e.status === 401) {
+          setAccessCode("");
+          var retryCode = ensureAccessCode();
+          if (retryCode) {
+            return requestCardOcr(CARD_OCR_FUNCTION_URL, doFetch, photoState.dataUrl, retryCode);
+          }
+        }
+        throw e;
+      });
+  }
+  /* 端末内読み取り（Tesseract）。AIが使えないときのフォールバック */
+  function runTesseractCardOcr(myRun) {
+    setOcrStatus("端末内で読み取り中…（初回は少し時間がかかります）");
     ocrBarWrap.classList.remove("hidden");
     ocrBar.style.width = "0%";
-    recognizeCardText(photoState.dataUrl, function (p) {
+    return recognizeCardText(photoState.dataUrl, function (p) {
       if (myRun === ocrRunId) ocrBar.style.width = Math.round((p || 0) * 100) + "%";
     }).then(function (text) {
       if (myRun !== ocrRunId) return;
       ocrBarWrap.classList.add("hidden");
-      var filled = applyOcrToCardForm(parseBusinessCard(text || ""));
+      var filled = applyOcrToCardForm(parseBusinessCard(repairOcrEmailText(text || "")));
       if (filled.length) {
-        setOcrStatus("読み取った内容を入れました：" + filled.join("・") + "\n合っているか確認を。黄色い欄が自動で入れた欄です。");
+        setOcrStatus("端末内で読み取りました：" + filled.join("・") + "\n合っているか確認を。黄色い欄が自動で入れた欄です。");
       } else {
         setOcrStatus("うまく読み取れませんでした。手で入力を。");
       }
@@ -1803,6 +1908,26 @@ function renderCardForm(placeId, cardId) {
       if (myRun !== ocrRunId) return;
       ocrBarWrap.classList.add("hidden");
       setOcrStatus("うまく読み取れませんでした。手で入力を。");
+    });
+  }
+  /* 読み取りの入口：まずAI、失敗したら端末内に自動で切り替える */
+  function runCardOcr() {
+    if (!photoState.dataUrl) return;
+    var myRun = ++ocrRunId;
+    ocrBtn.disabled = true;
+    setOcrStatus("AIで読み取り中…");
+    tryAiCardOcr().then(function (fields) {
+      if (myRun !== ocrRunId) return null;
+      var filled = applyOcrToCardForm(adaptAiCardFields(fields));
+      if (filled.length) {
+        setOcrStatus("AIで読み取りました：" + filled.join("・") + "\n合っているか確認を。黄色い欄が自動で入れた欄です。");
+        return null;
+      }
+      /* AIは応答したが項目を取り出せなかったので、端末内でも試す */
+      return runTesseractCardOcr(myRun);
+    }, function () {
+      if (myRun !== ocrRunId) return null;
+      return runTesseractCardOcr(myRun);
     }).then(function () {
       if (myRun === ocrRunId) ocrBtn.disabled = false;
     });
@@ -1858,9 +1983,44 @@ function loadTesseract() {
   });
   return tesseractPromise;
 }
+/* 端末内OCRの前処理：canvasで2倍に拡大し、グレースケール＋コントラスト強調して
+   読み取り精度を上げる。失敗したら元の画像データをそのまま返す */
+function preprocessCardImage(dataUrl) {
+  return new Promise(function (resolve) {
+    var img = new Image();
+    img.onload = function () {
+      try {
+        var scale = 2;
+        var w = (img.naturalWidth || img.width) * scale;
+        var h = (img.naturalHeight || img.height) * scale;
+        if (!w || !h) { resolve(dataUrl); return; }
+        var canvas = document.createElement("canvas");
+        canvas.width = w;
+        canvas.height = h;
+        var ctx = canvas.getContext("2d");
+        ctx.drawImage(img, 0, 0, w, h);
+        var imageData = ctx.getImageData(0, 0, w, h);
+        var d = imageData.data;
+        var contrast = 1.5;
+        for (var i = 0; i < d.length; i += 4) {
+          var g = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+          var v = ((g / 255 - 0.5) * contrast + 0.5) * 255;
+          v = v < 0 ? 0 : (v > 255 ? 255 : v);
+          d[i] = v; d[i + 1] = v; d[i + 2] = v;
+        }
+        ctx.putImageData(imageData, 0, 0);
+        resolve(canvas.toDataURL("image/png"));
+      } catch (e) { resolve(dataUrl); }
+    };
+    img.onerror = function () { resolve(dataUrl); };
+    img.src = dataUrl;
+  });
+}
+
 function recognizeCardText(dataUrl, onProgress) {
-  return loadTesseract().then(function (T) {
-    return T.recognize(dataUrl, "jpn+eng", {
+  return Promise.all([loadTesseract(), preprocessCardImage(dataUrl)]).then(function (r) {
+    var T = r[0];
+    return T.recognize(r[1], "jpn+eng", {
       logger: function (m) {
         if (m && m.status === "recognizing text" && onProgress) onProgress(m.progress || 0);
       }
