@@ -404,10 +404,23 @@ function normalizeLoginGuard(guard, now) {
   return g;
 }
 /* そのログイン失敗を「パスワード間違い」として数えるかどうか。
-   通信エラーなどは数えない（Firebaseのエラーコードで判定） */
+   パスワードを入れて入るのに失敗したら、原則として1回と数える。
+   Firebaseが間違いに対して返すコードは設定や状況で変わる
+   （auth/invalid-credential、auth/wrong-password、auth/user-not-found、
+   auth/invalid-login-credentials 等）。数える側を一覧方式にすると、
+   一覧に無いコードが返った回だけ数え漏れてロックが1回分遅れるため、
+   パスワードの確認自体ができなかった失敗（通信エラー、Firebase側の
+   回数制限、時間切れ、設定エラー）だけを対象外にする */
+var LOGIN_TRANSIENT_CODES = [
+  "auth/network-request-failed",   /* 通信エラー */
+  "auth/too-many-requests",        /* Firebase側で既に制限がかかっている */
+  "auth/timeout",                  /* 時間切れ */
+  "auth/internal-error",           /* Firebase側の一時的なエラー */
+  "auth/operation-not-allowed"     /* ログイン方法自体が無効な設定 */
+];
 function isPasswordError(err) {
   var code = (err && typeof err.code === "string") ? err.code : "";
-  return code === "auth/wrong-password" || code === "auth/invalid-credential" || code === "auth/user-not-found";
+  return LOGIN_TRANSIENT_CODES.indexOf(code) < 0;
 }
 /* ロック中の表示文 */
 function loginLockMessage(guard, now) {
