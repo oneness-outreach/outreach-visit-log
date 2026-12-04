@@ -71,11 +71,11 @@
   .ocr-bar > div{height:100%; background:var(--accent); width:0%; transition:width .2s;}
   .empty{color:var(--sub); text-align:center; padding:26px 10px; font-size:14px;}
   a{color:var(--accent);}
-  .lock-overlay{position:fixed; inset:0; background:#ffffff; z-index:100; overflow-y:auto;
+  .login-overlay{position:fixed; inset:0; background:#ffffff; z-index:100; overflow-y:auto;
     display:flex; justify-content:center; align-items:flex-start; padding:56px 16px 24px;}
-  .lock-box{width:100%; max-width:360px; border:1px solid var(--line); border-radius:4px; padding:20px 16px;}
-  .lock-box h2{margin:0 0 6px; font-size:20px;}
-  .lock-error{color:var(--danger); font-size:14px; margin:10px 0 0;}
+  .login-box{width:100%; max-width:360px; border:1px solid var(--line); border-radius:4px; padding:20px 16px;}
+  .login-box h2{margin:0 0 6px; font-size:20px;}
+  .login-error{color:var(--danger); font-size:14px; margin:10px 0 0;}
 </style>
 </head>
 <body>
@@ -83,15 +83,15 @@
   <h1>広報活動記録</h1>
   <p>訪問先・名刺・感触のメモ（みんなで共有）</p>
 </header>
-<div class="notice">リンクを知っている人は、ログインなしでそのまま使えます。名刺など個人情報が入っているので、扱いには気をつけて。</div>
+<div class="notice">このアプリは、パスワードを知っている職員だけが見られます。名刺など個人情報が入っているので、扱いには気をつけて。</div>
 <main id="app"></main>
-<div id="lockScreen" class="lock-overlay hidden">
-  <div class="lock-box">
+<div id="loginScreen" class="login-overlay">
+  <div class="login-box">
     <h2>広報活動記録</h2>
-    <p class="muted" style="margin:0 0 12px;">合言葉を入力してください</p>
-    <input type="password" id="lockInput" autocomplete="off" placeholder="合言葉">
-    <p class="lock-error hidden" id="lockError">合言葉が違います</p>
-    <div class="row" style="margin-top:12px;"><button class="primary grow" id="lockOpen">開く</button></div>
+    <p class="muted" style="margin:0 0 12px;">パスワードを入力してください</p>
+    <input type="password" id="loginPassword" autocomplete="current-password" placeholder="パスワード">
+    <p class="login-error hidden" id="loginError">パスワードが違います</p>
+    <div class="row" style="margin-top:12px;"><button class="primary grow" id="loginBtn">入る</button></div>
   </div>
 </div>
 <button class="fab hidden" id="fabAdd">＋ 訪問先を追加</button>
@@ -102,6 +102,8 @@ import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/fireba
 import { getFirestore, collection, doc, addDoc, setDoc, updateDoc, deleteDoc,
   onSnapshot, writeBatch, query, orderBy }
   from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
+import { getAuth, signInWithEmailAndPassword, onAuthStateChanged, signOut }
+  from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
 
 /* ============ Firebase 設定（公開前提の設定値） ============ */
 const firebaseConfig = {
@@ -129,10 +131,9 @@ var POINT_PHRASES = ["担当者と面会できた", "資料を渡した", "前�
 var SUMMARY_FUNCTION_URL = "https://asia-northeast1-outreach-visit-log.cloudfunctions.net/summarize";
 /* AI要約の合言葉を端末に保存するlocalStorageのキー */
 var ACCESS_CODE_KEY = "outreachVisitLogSummaryCode";
-/* アプリ全体の合言葉ロック。合言葉そのものは書かず、SHA-256ハッシュ（16進）だけを持つ */
-var APP_LOCK_HASH = "0fc876c0e9c6608dad145d6a8fa8f8b5ffa615a9df5bb61b577581cd3929a18b";
-/* ロック解除済みフラグを端末に保存するlocalStorageのキー（値にはハッシュを使う） */
-var UNLOCK_KEY = "outreachVisitLogUnlocked";
+/* ログイン用の共有アカウントのメールアドレス（固定）。
+   パスワードはコードに書かず、ログイン画面で入力する */
+var STAFF_EMAIL = "staff@oneness-outreach.app";
 var COLLECTIONS = ["destinations", "cards", "visits"];
 
 function uid() {
@@ -322,31 +323,20 @@ function writeAccessCode(storage, code) {
   try { if (storage) storage.setItem(ACCESS_CODE_KEY, typeof code === "string" ? code : ""); }
   catch (e) {}
 }
-/* ---- 合言葉ロック：純粋ヘルパー（テスト対象） ---- */
-/* バイト列を16進文字列にする */
-function bufferToHex(buf) {
-  var bytes = new Uint8Array(buf);
-  var out = "";
-  for (var i = 0; i < bytes.length; i++) out += ("0" + bytes[i].toString(16)).slice(-2);
-  return out;
+/* ---- ログイン：純粋ヘルパー（テスト対象） ---- */
+/* ログイン画面を出すかどうか（未ログインなら出す） */
+function shouldShowLogin(user) { return !user; }
+/* 認証状態が変わったときに、Firestoreの購読をどうするか。
+   "start"（始める）／"stop"（止める）／""（何もしない） */
+function listenerActionForAuth(user, started) {
+  if (user && !started) return "start";
+  if (!user && started) return "stop";
+  return "";
 }
-/* 入力した合言葉のハッシュが、保存済みハッシュと合っているか */
-function passcodeHashMatches(hex) {
-  return typeof hex === "string" && hex === APP_LOCK_HASH;
+/* パスワードが入力されているか（空ならログインを試みない） */
+function loginInputReady(password) {
+  return typeof password === "string" && password.length > 0;
 }
-/* ロック解除フラグの読み書き（値は合言葉のハッシュ。合言葉そのものは保存しない） */
-function readUnlocked(storage) {
-  try { return storage ? storage.getItem(UNLOCK_KEY) === APP_LOCK_HASH : false; }
-  catch (e) { return false; }
-}
-function writeUnlocked(storage) {
-  try { if (storage) storage.setItem(UNLOCK_KEY, APP_LOCK_HASH); } catch (e) {}
-}
-function clearUnlocked(storage) {
-  try { if (storage) storage.removeItem(UNLOCK_KEY); } catch (e) {}
-}
-/* ロック画面を出すかどうか（解除済みフラグが無ければ出す） */
-function shouldShowLock(storage) { return !readUnlocked(storage); }
 /* 要約リクエストの組み立て */
 function buildSummaryRequest(transcript, accessCode) {
   return {
@@ -751,9 +741,10 @@ function startRecordingSession(handlers) {
   return session;
 }
 
-/* ============ Firebase データ層（ログインなし・Firestore共有） ============ */
+/* ============ Firebase データ層（ログイン必須・Firestore共有） ============ */
 var fbApp = initializeApp(firebaseConfig);
 var fs = getFirestore(fbApp);
+var auth = getAuth(fbApp);
 var state = { destinations: [], cards: [], visits: [] };
 var unsubscribers = [];
 
@@ -1029,39 +1020,46 @@ function defaultStorage() {
 }
 function getAccessCode() { return readAccessCode(defaultStorage()); }
 function setAccessCode(code) { writeAccessCode(defaultStorage(), code); }
-/* ---- 合言葉ロック：入力をハッシュ化して照合し、画面の表示を切り替える ---- */
-function checkPasscode(input) {
-  var text = typeof input === "string" ? input.trim() : "";
-  if (!text || !window.crypto || !crypto.subtle || !crypto.subtle.digest) return Promise.resolve(false);
-  var data = new TextEncoder().encode(text);
-  return crypto.subtle.digest("SHA-256", data).then(function (buf) {
-    return passcodeHashMatches(bufferToHex(buf));
-  }).catch(function () { return false; });
-}
-var lockScreenEl = document.getElementById("lockScreen");
-var lockInputEl = document.getElementById("lockInput");
-var lockErrorEl = document.getElementById("lockError");
-function showLockScreen() { if (lockScreenEl) lockScreenEl.classList.remove("hidden"); }
-function hideLockScreen() { if (lockScreenEl) lockScreenEl.classList.add("hidden"); }
-function tryUnlock() {
-  var input = lockInputEl ? lockInputEl.value : "";
-  checkPasscode(input).then(function (ok) {
-    if (!ok) { if (lockErrorEl) lockErrorEl.classList.remove("hidden"); return; }
-    writeUnlocked(defaultStorage());
-    setAccessCode(typeof input === "string" ? input.trim() : "");
-    if (lockErrorEl) lockErrorEl.classList.add("hidden");
-    if (lockInputEl) lockInputEl.value = "";
-    hideLockScreen();
+/* ---- ログイン：共有アカウントで入り、認証が済むまでデータ購読を始めない ---- */
+var loginScreenEl = document.getElementById("loginScreen");
+var loginPasswordEl = document.getElementById("loginPassword");
+var loginErrorEl = document.getElementById("loginError");
+var loginBtnEl = document.getElementById("loginBtn");
+function showLoginScreen() { if (loginScreenEl) loginScreenEl.classList.remove("hidden"); }
+function hideLoginScreen() { if (loginScreenEl) loginScreenEl.classList.add("hidden"); }
+/* パスワードでログインする。成功したら要約の合言葉としても保存する
+   （合言葉は同じもの。画面の切り替えは onAuthStateChanged 側で行う） */
+function tryLogin() {
+  var pw = loginPasswordEl ? loginPasswordEl.value : "";
+  if (!loginInputReady(pw)) { if (loginErrorEl) loginErrorEl.classList.remove("hidden"); return; }
+  if (loginBtnEl) loginBtnEl.disabled = true;
+  signInWithEmailAndPassword(auth, STAFF_EMAIL, pw).then(function () {
+    setAccessCode(pw);
+    if (loginErrorEl) loginErrorEl.classList.add("hidden");
+    if (loginPasswordEl) loginPasswordEl.value = "";
+  }).catch(function (err) {
+    console.error("signIn error", err);
+    if (loginErrorEl) loginErrorEl.classList.remove("hidden");
+  }).then(function () {
+    if (loginBtnEl) loginBtnEl.disabled = false;
   });
 }
-/* ロックをかけ直す（解除フラグと要約の合言葉を消して、ロック画面に戻る） */
-function relockApp() {
-  clearUnlocked(defaultStorage());
-  setAccessCode("");
-  if (lockInputEl) lockInputEl.value = "";
-  if (lockErrorEl) lockErrorEl.classList.add("hidden");
-  showLockScreen();
-  window.scrollTo(0, 0);
+/* ログアウトする（画面戻しと購読停止は onAuthStateChanged 側で行う） */
+function logoutApp() {
+  signOut(auth).catch(function (err) { console.error("signOut error", err); });
+}
+/* 認証ゲート：未ログインならログイン画面だけを出し、購読は始めない。
+   ログイン済みなら購読を始めて通常画面を描く */
+var listenersStarted = false;
+function startAuthGate() {
+  onAuthStateChanged(auth, function (user) {
+    var action = listenerActionForAuth(user, listenersStarted);
+    if (action === "start") { startListeners(); listenersStarted = true; }
+    if (action === "stop") { stopListeners(); listenersStarted = false; }
+    if (shouldShowLogin(user)) { showLoginScreen(); return; }
+    hideLoginScreen();
+    render();
+  });
 }
 /* 合言葉を返す。未保存なら初回だけ入力を求めて保存する（キャンセル時は ""） */
 function ensureAccessCode() {
@@ -1544,7 +1542,7 @@ function renderCardForm(placeId, cardId) {
     + '<label>メール</label><input id="c_email" value="' + esc(c ? c.email : "") + '" inputmode="email">'
     + '<label>メモ</label><textarea id="c_note">' + esc(c ? c.note : "") + "</textarea>"
     + '<label>名刺の写真</label>'
-    + '<div class="warn">写真は長辺1280pxに縮小して記録と一緒に保存され、開いた人みんなに共有されます。写真を選ぶと文字を読み取り、氏名・電話などを自動で入力します（読み取りはこの端末の中だけ。あとから手で直せます）。</div>'
+    + '<div class="warn">写真は長辺1280pxに縮小して記録と一緒に保存され、職員みんなに共有されます。写真を選ぶと文字を読み取り、氏名・電話などを自動で入力します（読み取りはこの端末の中だけ。あとから手で直せます）。</div>'
     + '<input id="c_photo" type="file" accept="image/*">'
     + '<img id="c_photo_prev" class="thumb' + (c && c.photo ? "" : " hidden") + '" alt="名刺の写真"' + (c && c.photo ? ' src="' + c.photo + '"' : "") + '>'
     + '<button type="button" class="ghost' + (c && c.photo ? "" : " hidden") + '" id="c_photo_remove" style="color:var(--danger);">写真を削除する</button>'
@@ -2091,7 +2089,7 @@ function renderVisitForm(placeId, visitId) {
 function renderData() {
   var html = '<button class="ghost" id="back">← 一覧へ戻る</button>'
     + '<div class="card"><h3 style="margin-top:0;">データ管理</h3>'
-    + '<div class="warn">記録はクラウド（Firebase）に置いてあって、開いた人みんなで共有しています。'
+    + '<div class="warn">記録はクラウド（Firebase）に置いてあって、パスワードで入った職員みんなで共有しています。'
     + '録音音声だけは各端末の中に残るので、JSONのバックアップには入りません。'
     + '名刺写真は記録にもJSONにも入ります。JSONを読み込んで置き換えると、今の共有データは全部入れ替わります（この端末の録音も消えます）。</div>'
     + '<div class="row"><button class="primary grow" id="exp">JSONを書き出す（バックアップ）</button></div>'
@@ -2100,8 +2098,8 @@ function renderData() {
     + '<p class="muted">CSVは訪問記録を1行ずつ並べた表です。名刺一覧のCSVは、名刺を1件ずつ並べた表です。ExcelやGoogleスプレッドシートで開けます（このアプリへの読み込みには使えません）。</p>'
     + '<div class="row" style="margin-top:10px;"><button class="grow" id="sumCode">AI要約の合言葉を変更</button></div>'
     + '<p class="muted">合言葉はこの端末にだけ保存されます（今は' + (getAccessCode() ? "設定済み" : "未設定") + '）。AI要約は' + (summaryUrlReady(SUMMARY_FUNCTION_URL) ? "使えます" : "まだ準備中です") + '。</p>'
-    + '<div class="row" style="margin-top:10px;"><button class="grow" id="relock">この端末のロックをかけ直す</button></div>'
-    + '<p class="muted">次に開いたとき、合言葉を聞かれるようにします。合言葉を変えたときの確認用です。</p>'
+    + '<div class="row" style="margin-top:10px;"><button class="grow" id="logout">ログアウト</button></div>'
+    + '<p class="muted">この端末でログインをやめます。次に開いたときは、またパスワードを聞かれます。</p>'
     + '<div class="row" style="margin-top:10px;"><button class="grow" id="imp">JSONを読み込む（復元）</button></div>'
     + '<div class="row" style="margin-top:10px;"><button class="danger grow" id="wipe">すべてのデータを消す</button></div>'
     + '<p class="muted">登録件数：訪問先 ' + state.destinations.length + "件 ／ 名刺 " + state.cards.length + "件 ／ 訪問記録 " + state.visits.length + "件</p>"
@@ -2139,7 +2137,7 @@ function renderData() {
     alert(input.trim() ? "合言葉を保存しました。" : "合言葉を消しました。");
     render();
   });
-  document.getElementById("relock").addEventListener("click", function () { relockApp(); });
+  document.getElementById("logout").addEventListener("click", function () { logoutApp(); });
   var fileInput = document.getElementById("importFile");
   document.getElementById("imp").addEventListener("click", function () { fileInput.click(); });
   fileInput.onchange = function () {
@@ -2174,13 +2172,11 @@ function renderData() {
   });
 }
 
-/* ============ 起動（合言葉ロックの確認をしてから開始） ============ */
-document.getElementById("lockOpen").addEventListener("click", tryUnlock);
-if (lockInputEl) lockInputEl.addEventListener("keydown", function (e) { if (e.key === "Enter") tryUnlock(); });
-if (shouldShowLock(defaultStorage())) showLockScreen();
+/* ============ 起動（認証ゲートを通してから開始） ============ */
+document.getElementById("loginBtn").addEventListener("click", tryLogin);
+if (loginPasswordEl) loginPasswordEl.addEventListener("keydown", function (e) { if (e.key === "Enter") tryLogin(); });
 fab.addEventListener("click", function () { go("placeForm", null); });
-startListeners();
-render();
+startAuthGate();
 </script>
 </body>
 </html>
