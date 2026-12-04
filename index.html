@@ -77,6 +77,7 @@
   .login-box h2{margin:0 0 6px; font-size:20px;}
   .login-error{color:var(--danger); font-size:14px; margin:10px 0 0;}
   .login-lock{color:var(--danger); font-size:14px; margin:10px 0 0;}
+  .login-notice{color:#2f6b2f; font-size:14px; margin:10px 0 0;}
 </style>
 </head>
 <body>
@@ -93,7 +94,14 @@
     <input type="password" id="loginPassword" autocomplete="current-password" placeholder="パスワード">
     <p class="login-error hidden" id="loginError">パスワードが違います</p>
     <p class="login-lock hidden" id="loginLockMsg"></p>
+    <p class="login-notice hidden" id="loginNotice"></p>
     <div class="row" style="margin-top:12px;"><button class="primary grow" id="loginBtn">入る</button></div>
+    <div class="row hidden" id="unlockRow" style="margin-top:8px;"><button class="grow" id="unlockBtn">ロックを解除する</button></div>
+    <div id="unlockForm" class="hidden" style="margin-top:10px;">
+      <input type="password" id="unlockPassword" autocomplete="off" placeholder="管理用パスワード">
+      <p class="login-error hidden" id="unlockError">管理用パスワードが違います</p>
+      <div class="row" style="margin-top:8px;"><button class="primary grow" id="unlockSubmit">解除する</button></div>
+    </div>
   </div>
 </div>
 <button class="fab hidden" id="fabAdd">＋ 訪問先を追加</button>
@@ -104,7 +112,7 @@ import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.2/fireba
 import { getFirestore, collection, doc, addDoc, setDoc, updateDoc, deleteDoc,
   onSnapshot, writeBatch, query, orderBy }
   from "https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore.js";
-import { getAuth, signInWithEmailAndPassword, onAuthStateChanged, signOut }
+import { getAuth, signInWithCustomToken, onAuthStateChanged, signOut }
   from "https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js";
 
 /* ============ Firebase 設定（公開前提の設定値） ============ */
@@ -133,9 +141,9 @@ var POINT_PHRASES = ["担当者と面会できた", "資料を渡した", "前�
 var SUMMARY_FUNCTION_URL = "https://asia-northeast1-outreach-visit-log.cloudfunctions.net/summarize";
 /* AI要約の合言葉を端末に保存するlocalStorageのキー */
 var ACCESS_CODE_KEY = "outreachVisitLogSummaryCode";
-/* ログイン用の共有アカウントのメールアドレス（固定）。
-   パスワードはコードに書かず、ログイン画面で入力する */
-var STAFF_EMAIL = "staff@oneness-outreach.app";
+/* ログイン判定・ロック解除（Cloud Functions経由）。URLは関数のデプロイ後にここへ差し込む */
+var LOGIN_FUNCTION_URL = "https://asia-northeast1-outreach-visit-log.cloudfunctions.net/staffLogin";
+var UNLOCK_FUNCTION_URL = "https://asia-northeast1-outreach-visit-log.cloudfunctions.net/staffUnlock";
 var COLLECTIONS = ["destinations", "cards", "visits"];
 
 function uid() {
@@ -339,40 +347,74 @@ function listenerActionForAuth(user, started) {
 function loginInputReady(password) {
   return typeof password === "string" && password.length > 0;
 }
-/* ---- ログインブロック：純粋ヘルパー（テスト対象） ----
-   パスワードを続けて間違えたら、その端末ではしばらくログインを試せなくする。
-   状態（失敗回数とロック解除時刻）は localStorage に保存する */
-var LOGIN_GUARD_KEY = "outreachVisitLogLoginGuard";
-var LOGIN_MAX_FAILURES = 5;                 /* 連続でこの回数間違えたらロックする */
-var LOGIN_LOCK_MS = 3 * 60 * 60 * 1000;     /* ロックする時間：3時間 */
-/* ガード状態の初期値 */
-function emptyLoginGuard() { return { fails: 0, lockedUntil: 0 }; }
-/* 壊れた値・型違いが混ざっても落ちないよう、数値だけを取り出す */
-function sanitizeLoginGuard(g) {
-  var s = (g && typeof g === "object") ? g : {};
-  return {
-    fails: (typeof s.fails === "number" && isFinite(s.fails) && s.fails > 0) ? Math.floor(s.fails) : 0,
-    lockedUntil: (typeof s.lockedUntil === "number" && isFinite(s.lockedUntil) && s.lockedUntil > 0) ? s.lockedUntil : 0
-  };
+/* ---- ログイン（関数経由）：純粋ヘルパー（テスト対象） ----
+   ログイン判定は Cloud Functions の staffLogin に任せる。
+   失敗回数の記録とロックはサーバー側（接続元IPごと）で行うため、
+   この端末にはロック状態を持たない */
+/* ログインリクエストの組み立て */
+function buildLoginRequest(password) {
+  return { password: typeof password === "string" ? password : "" };
 }
-/* 保存されたJSON文字列をガード状態に直す（読めなければ初期値） */
-function parseLoginGuard(json) {
-  if (typeof json !== "string" || !json) return emptyLoginGuard();
-  var obj = null;
-  try { obj = JSON.parse(json); } catch (e) { return emptyLoginGuard(); }
-  return sanitizeLoginGuard(obj);
+/* ロック解除リクエストの組み立て */
+function buildUnlockRequest(adminPassword) {
+  return { adminPassword: typeof adminPassword === "string" ? adminPassword : "" };
 }
-/* ガード状態を保存用のJSON文字列にする */
-function stringifyLoginGuard(g) { return JSON.stringify(sanitizeLoginGuard(g)); }
-/* ロック中かどうか（now は現在時刻ミリ秒） */
-function loginLocked(guard, now) {
-  var g = sanitizeLoginGuard(guard);
-  return g.lockedUntil > 0 && g.lockedUntil > now;
+/* staffLogin の応答JSONを画面側の分岐形式に直す。
+   {type:"token", token} / {type:"invalid", remaining} /
+   {type:"locked", retryAfterSec} / {type:"error"} */
+function interpretLoginResponse(json) {
+  if (!json || typeof json !== "object") return { type: "error" };
+  if (typeof json.token === "string" && json.token) return { type: "token", token: json.token };
+  if (json.locked === true) {
+    var sec = (typeof json.retryAfterSec === "number" && isFinite(json.retryAfterSec) && json.retryAfterSec > 0) ? Math.ceil(json.retryAfterSec) : 0;
+    return { type: "locked", retryAfterSec: sec };
+  }
+  if (json.error === "invalid") {
+    var left = (typeof json.remaining === "number" && isFinite(json.remaining) && json.remaining > 0) ? Math.floor(json.remaining) : 0;
+    return { type: "invalid", remaining: left };
+  }
+  return { type: "error" };
 }
-/* ロックの残り時間（ミリ秒）。ロック中でなければ0 */
-function loginLockRemainingMs(guard, now) {
-  var g = sanitizeLoginGuard(guard);
-  return g.lockedUntil > now ? g.lockedUntil - now : 0;
+/* staffUnlock の応答JSONを分岐形式に直す。{ok:true} / {ok:false} */
+function interpretUnlockResponse(json) {
+  if (!json || typeof json !== "object") return { ok: false };
+  return { ok: json.ok === true };
+}
+/* パスワード間違い時の表示文（ロックまでの残り回数はサーバーが返す） */
+function loginFailMessage(remaining) {
+  var left = (typeof remaining === "number" && isFinite(remaining)) ? Math.floor(remaining) : 0;
+  if (left <= 0) return "パスワードが違います";
+  return "パスワードが違います（あと" + left + "回間違えると、しばらく使えなくなります）";
+}
+/* ロック中の表示文（retryAfterSec はサーバーが返した残り秒数） */
+function loginLockMessage(retryAfterSec) {
+  var sec = (typeof retryAfterSec === "number" && isFinite(retryAfterSec) && retryAfterSec > 0) ? retryAfterSec : 0;
+  return "間違えが続いたため、この回線からはしばらく使えません。あと" + formatLockRemaining(sec * 1000) + "ほど待ってください。";
+}
+/* staffLogin を呼ぶ。fetchImpl は (url, options) => Promise<Response> 互換。
+   戻り値は interpretLoginResponse の形式。通信エラー時は throw する */
+function requestStaffLogin(url, fetchImpl, password) {
+  return fetchImpl(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(buildLoginRequest(password))
+  }).then(function (res) {
+    return res.json().catch(function () { return null; });
+  }).then(function (json) {
+    return interpretLoginResponse(json);
+  });
+}
+/* staffUnlock を呼ぶ。戻り値は interpretUnlockResponse の形式。通信エラー時は throw する */
+function requestStaffUnlock(url, fetchImpl, adminPassword) {
+  return fetchImpl(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(buildUnlockRequest(adminPassword))
+  }).then(function (res) {
+    return res.json().catch(function () { return null; });
+  }).then(function (json) {
+    return interpretUnlockResponse(json);
+  });
 }
 /* 残り時間を「◯時間◯分」の形にする（1分未満は1分に切り上げ） */
 function formatLockRemaining(ms) {
@@ -383,57 +425,6 @@ function formatLockRemaining(ms) {
   if (h > 0 && m > 0) return h + "時間" + m + "分";
   if (h > 0) return h + "時間";
   return m + "分";
-}
-/* パスワード間違いを1回分記録した新しいガード状態を返す。
-   ロック中は数えない。解除時刻を過ぎていたら仕切り直してから数える。
-   上限回数に達したらロック開始（解除時刻＝now＋3時間） */
-function recordLoginFailure(guard, now) {
-  var g = sanitizeLoginGuard(guard);
-  if (g.lockedUntil > now) return g;
-  if (g.lockedUntil > 0) g = emptyLoginGuard();
-  g.fails += 1;
-  if (g.fails >= LOGIN_MAX_FAILURES) g.lockedUntil = now + LOGIN_LOCK_MS;
-  return g;
-}
-/* ログイン成功時のガード状態（失敗回数をリセット） */
-function recordLoginSuccess() { return emptyLoginGuard(); }
-/* 解除時刻を過ぎていたらリセットした状態を返す（画面表示前の正規化用） */
-function normalizeLoginGuard(guard, now) {
-  var g = sanitizeLoginGuard(guard);
-  if (g.lockedUntil > 0 && g.lockedUntil <= now) return emptyLoginGuard();
-  return g;
-}
-/* そのログイン失敗を「パスワード間違い」として数えるかどうか。
-   パスワードを入れて入るのに失敗したら、原則として1回と数える。
-   Firebaseが間違いに対して返すコードは設定や状況で変わる
-   （auth/invalid-credential、auth/wrong-password、auth/user-not-found、
-   auth/invalid-login-credentials 等）。数える側を一覧方式にすると、
-   一覧に無いコードが返った回だけ数え漏れてロックが1回分遅れるため、
-   パスワードの確認自体ができなかった失敗だけを対象外にする。
-   注意：auth/too-many-requests は「短時間に失敗が続いた」結果として返る
-   もの（連続失敗でFirebase側のスロットリングが効いた状態）であり、
-   間違いの蓄積そのものなので、対象外にせず1回と数える。対象外にするのは
-   純粋な通信障害・タイムアウト・内部エラー・設定エラーだけ */
-var LOGIN_TRANSIENT_CODES = [
-  "auth/network-request-failed",   /* 通信エラー */
-  "auth/timeout",                  /* 時間切れ */
-  "auth/internal-error",           /* Firebase側の一時的なエラー */
-  "auth/operation-not-allowed"     /* ログイン方法自体が無効な設定 */
-];
-function isPasswordError(err) {
-  var code = (err && typeof err.code === "string") ? err.code : "";
-  return LOGIN_TRANSIENT_CODES.indexOf(code) < 0;
-}
-/* ロック中の表示文 */
-function loginLockMessage(guard, now) {
-  return "間違えが続いたため、しばらく使えません。あと" + formatLockRemaining(loginLockRemainingMs(guard, now)) + "ほど待ってください。";
-}
-/* パスワード間違い時の表示文（ロックまでの残り回数つき） */
-function loginFailMessage(guard) {
-  var g = sanitizeLoginGuard(guard);
-  var left = LOGIN_MAX_FAILURES - g.fails;
-  if (left <= 0) return "パスワードが違います";
-  return "パスワードが違います（あと" + left + "回間違えると、しばらく使えなくなります）";
 }
 /* 要約リクエストの組み立て */
 function buildSummaryRequest(transcript, accessCode) {
@@ -1118,82 +1109,125 @@ function defaultStorage() {
 }
 function getAccessCode() { return readAccessCode(defaultStorage()); }
 function setAccessCode(code) { writeAccessCode(defaultStorage(), code); }
-/* ---- ログインブロック：ガード状態の読み書き（この端末のlocalStorage） ---- */
-function readLoginGuard() {
-  var storage = defaultStorage();
-  var raw = null;
-  try { raw = storage ? storage.getItem(LOGIN_GUARD_KEY) : null; } catch (e) { raw = null; }
-  return parseLoginGuard(raw);
-}
-function writeLoginGuard(g) {
-  var storage = defaultStorage();
-  try { if (storage) storage.setItem(LOGIN_GUARD_KEY, stringifyLoginGuard(g)); } catch (e) {}
-}
-/* ---- ログイン：共有アカウントで入り、認証が済むまでデータ購読を始めない ---- */
+/* ---- ログイン：関数経由で入り、認証が済むまでデータ購読を始めない ---- */
 var loginScreenEl = document.getElementById("loginScreen");
 var loginPasswordEl = document.getElementById("loginPassword");
 var loginErrorEl = document.getElementById("loginError");
 var loginLockMsgEl = document.getElementById("loginLockMsg");
 var loginBtnEl = document.getElementById("loginBtn");
+var unlockRowEl = document.getElementById("unlockRow");
+var unlockBtnEl = document.getElementById("unlockBtn");
+var unlockFormEl = document.getElementById("unlockForm");
+var unlockPasswordEl = document.getElementById("unlockPassword");
+var unlockErrorEl = document.getElementById("unlockError");
+var unlockSubmitEl = document.getElementById("unlockSubmit");
+var loginNoticeEl = document.getElementById("loginNotice");
+/* ロック状態はサーバー側（接続元IPごと）が正。この画面では、ログイン試行の
+   応答でロックと分かった間だけ入力を止める（解除予定時刻はメモリに持つ） */
+var loginLockUntilMs = 0;
 var loginLockTimer = null;
 function showLoginScreen() { if (loginScreenEl) loginScreenEl.classList.remove("hidden"); refreshLoginLockUI(); }
 function hideLoginScreen() {
   if (loginScreenEl) loginScreenEl.classList.add("hidden");
   if (loginLockTimer) { clearInterval(loginLockTimer); loginLockTimer = null; }
 }
+function loginLockedNow() { return loginLockUntilMs > Date.now(); }
 /* ロック状態に合わせてログイン画面を切り替える。ロック中は入力欄とボタンを
-   止めて残り時間の文言を出し、30秒ごとに表示を更新する（期限が来たら自動で戻る） */
+   止めて残り時間の文言と「ロックを解除する」ボタンを出し、30秒ごとに表示を
+   更新する（解除予定時刻を過ぎたら自動で通常表示に戻る） */
 function refreshLoginLockUI() {
-  var guard = normalizeLoginGuard(readLoginGuard(), Date.now());
-  writeLoginGuard(guard);
-  var locked = loginLocked(guard, Date.now());
+  var locked = loginLockedNow();
   if (loginPasswordEl) loginPasswordEl.disabled = locked;
   if (loginBtnEl) loginBtnEl.disabled = locked;
   if (loginLockMsgEl) {
     if (locked) {
-      loginLockMsgEl.textContent = loginLockMessage(guard, Date.now());
+      loginLockMsgEl.textContent = loginLockMessage((loginLockUntilMs - Date.now()) / 1000);
       loginLockMsgEl.classList.remove("hidden");
     } else {
       loginLockMsgEl.classList.add("hidden");
     }
   }
+  if (unlockRowEl) {
+    if (locked) unlockRowEl.classList.remove("hidden");
+    else unlockRowEl.classList.add("hidden");
+  }
+  if (!locked && unlockFormEl) unlockFormEl.classList.add("hidden");
   if (locked && loginErrorEl) loginErrorEl.classList.add("hidden");
   if (loginLockTimer) { clearInterval(loginLockTimer); loginLockTimer = null; }
   if (locked) loginLockTimer = setInterval(refreshLoginLockUI, 30000);
   return locked;
 }
-/* パスワードでログインする。成功したら要約の合言葉としても保存する
+/* サーバーの応答でロックと分かったときにロック表示へ切り替える */
+function enterLoginLock(retryAfterSec) {
+  var sec = (typeof retryAfterSec === "number" && isFinite(retryAfterSec) && retryAfterSec > 0) ? retryAfterSec : 0;
+  loginLockUntilMs = Date.now() + sec * 1000;
+  refreshLoginLockUI();
+}
+function showLoginError(text) {
+  if (loginErrorEl) { loginErrorEl.textContent = text; loginErrorEl.classList.remove("hidden"); }
+}
+function showLoginNotice(text) {
+  if (loginNoticeEl) { loginNoticeEl.textContent = text; loginNoticeEl.classList.remove("hidden"); }
+}
+function hideLoginNotice() { if (loginNoticeEl) loginNoticeEl.classList.add("hidden"); }
+/* パスワードでログインする。判定は staffLogin 関数に任せ、返ってきた
+   カスタムトークンでサインインする。成功したら要約の合言葉としても保存する
    （合言葉は同じもの。画面の切り替えは onAuthStateChanged 側で行う）
-   パスワード間違いが続いたら数える。成功したらリセットする。
-   ロック中はそもそも試みない */
+   失敗回数の記録とロックはサーバー側で行う。ロック中はそもそも試みない */
 function tryLogin() {
-  if (loginLocked(readLoginGuard(), Date.now())) { refreshLoginLockUI(); return; }
+  if (loginLockedNow()) { refreshLoginLockUI(); return; }
   var pw = loginPasswordEl ? loginPasswordEl.value : "";
-  if (!loginInputReady(pw)) {
-    if (loginErrorEl) { loginErrorEl.textContent = "パスワードが違います"; loginErrorEl.classList.remove("hidden"); }
+  if (!loginInputReady(pw)) { showLoginError("パスワードが違います"); return; }
+  hideLoginNotice();
+  if (loginBtnEl) loginBtnEl.disabled = true;
+  requestStaffLogin(LOGIN_FUNCTION_URL, function (u, o) { return fetch(u, o); }, pw).then(function (r) {
+    if (r.type === "token") {
+      return signInWithCustomToken(auth, r.token).then(function () {
+        setAccessCode(pw);
+        if (loginErrorEl) loginErrorEl.classList.add("hidden");
+        if (loginPasswordEl) loginPasswordEl.value = "";
+      });
+    }
+    if (r.type === "invalid") { showLoginError(loginFailMessage(r.remaining)); return; }
+    if (r.type === "locked") { enterLoginLock(r.retryAfterSec); return; }
+    showLoginError("通信エラーです。電波の良いところでもう一度試してください");
+  }).catch(function (err) {
+    console.error("login error", err);
+    showLoginError("通信エラーです。電波の良いところでもう一度試してください");
+  }).then(function () {
+    if (!loginLockedNow() && loginBtnEl) loginBtnEl.disabled = false;
+  });
+}
+/* 「ロックを解除する」：管理用パスワードの入力欄を出す */
+function showUnlockForm() {
+  if (unlockRowEl) unlockRowEl.classList.add("hidden");
+  if (unlockFormEl) unlockFormEl.classList.remove("hidden");
+  if (unlockErrorEl) unlockErrorEl.classList.add("hidden");
+  if (unlockPasswordEl) unlockPasswordEl.focus();
+}
+/* 管理用パスワードでロックを解除する（staffUnlock 関数経由）。
+   解除できたら通常のログイン欄に戻す */
+function tryUnlock() {
+  var apw = unlockPasswordEl ? unlockPasswordEl.value : "";
+  if (!loginInputReady(apw)) {
+    if (unlockErrorEl) { unlockErrorEl.textContent = "管理用パスワードが違います"; unlockErrorEl.classList.remove("hidden"); }
     return;
   }
-  if (loginBtnEl) loginBtnEl.disabled = true;
-  signInWithEmailAndPassword(auth, STAFF_EMAIL, pw).then(function () {
-    writeLoginGuard(recordLoginSuccess());
-    setAccessCode(pw);
-    if (loginErrorEl) loginErrorEl.classList.add("hidden");
-    if (loginPasswordEl) loginPasswordEl.value = "";
-  }).catch(function (err) {
-    console.error("signIn error", err);
-    if (isPasswordError(err)) {
-      var g = recordLoginFailure(readLoginGuard(), Date.now());
-      writeLoginGuard(g);
-      if (!loginLocked(g, Date.now()) && loginErrorEl) {
-        loginErrorEl.textContent = loginFailMessage(g);
-        loginErrorEl.classList.remove("hidden");
-      }
-    } else if (loginErrorEl) {
-      loginErrorEl.textContent = "パスワードが違います";
-      loginErrorEl.classList.remove("hidden");
+  if (unlockSubmitEl) unlockSubmitEl.disabled = true;
+  requestStaffUnlock(UNLOCK_FUNCTION_URL, function (u, o) { return fetch(u, o); }, apw).then(function (r) {
+    if (r.ok) {
+      loginLockUntilMs = 0;
+      if (unlockPasswordEl) unlockPasswordEl.value = "";
+      refreshLoginLockUI();
+      showLoginNotice("ロックを解除しました");
+      return;
     }
+    if (unlockErrorEl) { unlockErrorEl.textContent = "管理用パスワードが違います"; unlockErrorEl.classList.remove("hidden"); }
+  }).catch(function (err) {
+    console.error("unlock error", err);
+    if (unlockErrorEl) { unlockErrorEl.textContent = "通信エラーです。電波の良いところでもう一度試してください"; unlockErrorEl.classList.remove("hidden"); }
   }).then(function () {
-    refreshLoginLockUI();
+    if (unlockSubmitEl) unlockSubmitEl.disabled = false;
   });
 }
 /* ログアウトする（画面戻しと購読停止は onAuthStateChanged 側で行う） */
@@ -2327,6 +2361,9 @@ function renderData() {
 /* ============ 起動（認証ゲートを通してから開始） ============ */
 document.getElementById("loginBtn").addEventListener("click", tryLogin);
 if (loginPasswordEl) loginPasswordEl.addEventListener("keydown", function (e) { if (e.key === "Enter") tryLogin(); });
+if (unlockBtnEl) unlockBtnEl.addEventListener("click", showUnlockForm);
+if (unlockSubmitEl) unlockSubmitEl.addEventListener("click", tryUnlock);
+if (unlockPasswordEl) unlockPasswordEl.addEventListener("keydown", function (e) { if (e.key === "Enter") tryUnlock(); });
 fab.addEventListener("click", function () { go("placeForm", null); });
 refreshLoginLockUI();
 startAuthGate();
